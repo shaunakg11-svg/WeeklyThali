@@ -39,12 +39,13 @@ export const buildCookMessage = (profile, day, date = new Date()) => {
   return lines.join('\n');
 };
 
-// Translate + open WhatsApp. Returns the final message text.
-export const sendMenuToCook = async (profile, day, date = new Date()) => {
-  const english = buildCookMessage(profile, day, date);
-  const text = await translateMenuForCook(english, profile?.cook?.language || 'English');
+export const prepareCookText = async (profile, day, date = new Date()) =>
+  translateMenuForCook(buildCookMessage(profile, day, date), profile?.cook?.language || 'English');
+
+export const openWhatsAppText = (profile, text, date = new Date()) => {
   const phone = cleanPhone(profile?.cook?.phone);
   window.open(`https://wa.me/${phone}?text=${encodeURIComponent(text)}`, '_blank', 'noopener');
   setCookSent(compactDateKey(date));
-  return text;
 };
+
+export const markCookSent = (date = new Date()) => setCookSent(compactDateKey(date));

@@ -6,6 +6,8 @@ import Profile from './components/Profile';
 import Onboarding from './components/Onboarding';
 import LoadingAnimation from './components/LoadingAnimation';
 import Acknowledge from './components/Acknowledge';
+import Paywall from './components/Paywall';
+import { startTrial, trialStatus, countGeneration } from './utils/trial';
 import {
   getProfile, saveProfile,
   getPlan, savePlan,
@@ -78,6 +80,39 @@ function MainApp() {
     () => getOnboardingComplete() || !!(getProfile().userName || '').trim()
   );
   const [pendingAction, setPendingAction] = useState(readPendingAction);
+  const [paywall, setPaywall] = useState(null); // null | 'locked' | 'upgrade'
+  const [trial, setTrial] = useState(trialStatus);
+  const [samplePlan, setSamplePlan] = useState(() => {
+    try { return JSON.parse(localStorage.getItem('sopa.samplePlan') || 'null'); } catch { return null; }
+  });
+  const sampleMode = profile.setupComplete === false;
+
+  // Users onboarded before v3.1 start their trial on first launch of this version.
+  useEffect(() => {
+    if (onboarded && !sampleMode) {
+      startTrial();
+      setTrial(trialStatus());
+    }
+  }, [onboarded, sampleMode]);
+
+  // Re-check trial expiry every minute while open.
+  useEffect(() => {
+    const t = setInterval(() => setTrial(trialStatus()), 60000);
+    return () => clearInterval(t);
+  }, []);
+
+  // Returns false (and shows the paywall) when the trial is over.
+  const allowGeneration = () => {
+    const st = trialStatus();
+    if (st.locked) {
+      setTrial(st);
+      setPaywall('locked');
+      return false;
+    }
+    countGeneration();
+    setTrial(trialStatus());
+    return true;
+  };
 
   useEffect(() => {
     if (pendingAction?.type === 'view' && pendingAction.value === 'today') {
@@ -114,9 +149,26 @@ function MainApp() {
   };
 
   const onCompleteOnboarding = (data) => {
-    saveProfile(data);
-    setProfile(data);
+    const done = { ...data, setupComplete: true };
+    saveProfile(done);
+    setProfile(done);
     setOnboardingComplete(true);
+    setOnboarded(true);
+    startTrial();
+    setTrial(trialStatus());
+    localStorage.removeItem('sopa.samplePlan');
+    setSamplePlan(null);
+    setTab('home');
+  };
+
+  // "Skip setup, show me a week": sensible defaults + a 3-day sample. Doesn't start the trial.
+  const onSkipSetup = (data) => {
+    const p = { ...data, setupComplete: false };
+    const sample = generatePlan(p, planOpts()).slice(0, 3);
+    saveProfile(p);
+    setProfile(p);
+    localStorage.setItem('sopa.samplePlan', JSON.stringify(sample));
+    setSamplePlan(sample);
     setOnboarded(true);
     setTab('home');
   };
@@ -132,6 +184,7 @@ function MainApp() {
   };
 
   const onGenerate = useCallback(async () => {
+    if (!allowGeneration()) return;
     setLoading({ ms: WEEK_LOADING_MS });
     const newPlan = generatePlan(profile, planOpts());
     await wait(WEEK_LOADING_MS);
@@ -169,9 +222,11 @@ function MainApp() {
     } finally {
       setLoadingInsight(false);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [profile]);
 
   const onGenerateToday = useCallback(async () => {
+    if (!allowGeneration()) return;
     setLoading({ ms: TODAY_LOADING_MS, headline: "Picking today's meals…" });
     const t = generateToday(profile, { ...planOpts(), weekPlan: plan });
     await wait(TODAY_LOADING_MS);
@@ -179,6 +234,7 @@ function MainApp() {
     saveTodayPlan(t);
     setLoading(null);
     findVideosForPlan([t]).catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [profile, plan]);
 
   const onUpdatePlan = (nextPlan) => {
@@ -198,7 +254,13 @@ function MainApp() {
   };
 
   if (!onboarded) {
-    return <Onboarding initial={profile.userName ? profile : null} onComplete={onCompleteOnboarding} />;
+    return (
+      <Onboarding
+        initial={profile.userName ? profile : null}
+        onComplete={onCompleteOnboarding}
+        onSkipSetup={profile.setupComplete === false ? null : onSkipSetup}
+      />
+    );
   }
 
   if (loading) {
@@ -225,6 +287,11 @@ function MainApp() {
           onLogCook={onLogCook}
           pendingAction={pendingAction}
           onClearPendingAction={() => setPendingAction(null)}
+          trial={trial}
+          onOpenPaywall={() => setPaywall(trial.locked ? 'locked' : 'upgrade')}
+          sampleMode={sampleMode}
+          samplePlan={samplePlan}
+          onFinishSetup={() => setOnboarded(false)}
         />
       )}
       {tab === 'library' && (
@@ -247,7 +314,13 @@ function MainApp() {
           profile={profile}
           onChange={onUpdateProfile}
           onResetOnboarding={onResetOnboarding}
+          trial={trial}
+          onOpenPaywall={() => setPaywall(trial.locked ? 'locked' : 'upgrade')}
         />
+      )}
+
+      {paywall && (
+        <Paywall profile={profile} reason={paywall} onClose={() => setPaywall(null)} />
       )}
 
       <nav className="nav" aria-label="Main">

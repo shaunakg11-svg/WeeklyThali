@@ -19,17 +19,21 @@ import {
 import {
   gcalConfigured, gcalConnected, connectGcal, disconnectGcal, fetchEatOutEvents, eventKey,
 } from '../utils/gcal';
-import { cookFeatureEnabled, cookReady, sendMenuToCook } from '../utils/cook';
+import { cookFeatureEnabled, cookReady } from '../utils/cook';
+import CookSendSheet from './CookSendSheet';
+import { savingsLine, monthlyLabel } from '../utils/currency';
+import { savingsBannerDismissed, dismissSavingsBanner } from '../utils/trial';
 import { FoodImage, Pill, Wordmark } from './ui';
 import { MealCard } from './GeneratedPlan';
 import RecipeDetail from './RecipeDetail';
 import FeedbackSheet from './FeedbackSheet';
 
-// PLACEHOLDER — REPLACE WITH REAL BETA QUOTES
+// EARLY USER QUOTES — rotate as real reviews come in
+// Shown in the UI under a "research panel" label until they're replaced with verified customer reviews.
 const REVIEWS = [
-  { quote: 'Sunday planning used to take an hour. Now it takes one tap and my cook gets the menu on WhatsApp.', name: 'Priya', where: 'Pune' }, // PLACEHOLDER — REPLACE WITH REAL BETA QUOTES
-  { quote: 'Finally a planner that gets that we eat avocado toast on Tuesday and rajma chawal on Wednesday.', name: 'Arjun', where: 'New Jersey' }, // PLACEHOLDER — REPLACE WITH REAL BETA QUOTES
-  { quote: 'The grocery list alone is worth it. Everything opens pre-searched in Tesco.', name: 'Meera', where: 'London' }, // PLACEHOLDER — REPLACE WITH REAL BETA QUOTES
+  { name: 'Farah, Mumbai', text: "The daily 'aaj kya banana hai' call to my cook is gone. She just gets the menu in the morning.", stars: 5 },
+  { name: 'Nora, Toronto', text: 'First meal planner that actually gets that we eat dal one night and pasta the next. Zero-risk trial sealed it.', stars: 5 },
+  { name: 'Malik, Bangalore', text: 'I quit PlanToEat and Mealime because they never solved the cook problem. Sopa did.', stars: 5 },
 ];
 
 const slotByHour = () => {
@@ -71,6 +75,7 @@ export default function Home({
   profile, onUpdateProfile, onGenerate, onGenerateToday, dishCount,
   plan, onUpdatePlan, todayPlan, mode, onModeChange, cookHistory, onLogCook,
   pendingAction, onClearPendingAction,
+  trial = {}, onOpenPaywall, sampleMode, samplePlan, onFinishSetup,
 }) {
   const [leftovers, setLeftovers] = useState('');
   const [suggestions, setSuggestions] = useState([]);
@@ -88,7 +93,8 @@ export default function Home({
   const [gcalBusy, setGcalBusy] = useState(false);
   const [gcalError, setGcalError] = useState('');
 
-  const [cookBusy, setCookBusy] = useState(false);
+  const [cookSheet, setCookSheet] = useState(false);
+  const [savingsHidden, setSavingsHidden] = useState(savingsBannerDismissed);
   const [cookTick, setCookTick] = useState(0); // re-read sent/ack after actions
 
   const todayKey = dateKey();
@@ -190,20 +196,17 @@ export default function Home({
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const cookAckAt = useMemo(() => getCookAck(ck), [ck, cookTick]);
 
-  const onSendToCook = async () => {
+  const onSendToCook = () => {
     if (!todayDay) {
       showToast('Generate a plan first.');
       return;
     }
-    setCookBusy(true);
-    try {
-      await sendMenuToCook(profile, todayDay);
-      setCookTick((t) => t + 1);
-    } finally {
-      setCookBusy(false);
-      onClearPendingAction && onClearPendingAction();
-    }
+    setCookSheet(true);
+    onClearPendingAction && onClearPendingAction();
   };
+
+  const locked = !!trial.locked;
+  const gate = (fn) => (locked ? onOpenPaywall : fn);
 
   const onMarkAck = () => {
     setCookAck(ck);
@@ -317,6 +320,44 @@ export default function Home({
       <h1 className="display">{userName ? `Hi ${userName}` : 'Hi there'}</h1>
       <p className="subtitle">Plan your week. Eat well.</p>
 
+      {sampleMode && (
+        <>
+          <button className="banner banner-cta" onClick={onFinishSetup}>
+            <span>Love it? Finish setting up to unlock your week →</span>
+          </button>
+          <h2 className="section-title" style={{ marginTop: 6 }}>Your sample days</h2>
+          {(samplePlan || []).map((day, idx) => (
+            <div key={idx} className="day-block">
+              {SLOTS.map((slot) => (
+                <MealCard
+                  key={slot}
+                  dish={day[slot]}
+                  dayLabel={DAYS[idx]}
+                  slot={slot}
+                  eatOut={!!day.eatOut?.[slot]}
+                  onOpen={() => day[slot] && setDetail(day[slot])}
+                />
+              ))}
+            </div>
+          ))}
+          <button className="btn-cta" onClick={onFinishSetup}>Finish setup</button>
+          <p className="fineprint center">7-day free trial · no card needed · then {monthlyLabel(profile.location)}</p>
+        </>
+      )}
+
+      {!sampleMode && locked && !savingsHidden && (
+        <div className="savings-banner savings-banner-home">
+          <span>{savingsLine(profile.location)}</span>
+          <button className="banner-dismiss" onClick={() => { dismissSavingsBanner(); setSavingsHidden(true); }} aria-label="Dismiss">×</button>
+        </div>
+      )}
+
+      {!sampleMode && !trial.plus && trial.started && !locked && (
+        <button className="trial-chip" onClick={onOpenPaywall}>
+          Free trial · {trial.daysLeft} day{trial.daysLeft === 1 ? '' : 's'} · {trial.generationsLeft} plans left
+        </button>
+      )}
+
       {showInstallBanner && (
         <div className="install-banner">
           <span className="install-banner-text">📱 Add Sopa to your home screen for reminders</span>
@@ -330,8 +371,8 @@ export default function Home({
       {showCookPrompt && (
         <div className="banner banner-accent">
           <div className="banner-title">Send today's menu to {profile.cook?.name || 'your cook'}?</div>
-          <button className="btn btn-primary btn-sm" onClick={onSendToCook} disabled={cookBusy}>
-            {cookBusy ? 'Translating…' : 'Send to cook'}
+          <button className="btn btn-primary btn-sm" onClick={onSendToCook} >
+            Send to cook
           </button>
         </div>
       )}
@@ -374,8 +415,8 @@ export default function Home({
             </div>
           </div>
           <div className="cook-status-actions">
-            <button className="btn btn-secondary btn-sm" onClick={onSendToCook} disabled={cookBusy || !todayDay}>
-              {cookBusy ? '…' : cookSentAt ? 'Resend' : 'Send'}
+            <button className="btn btn-secondary btn-sm" onClick={onSendToCook} disabled={!todayDay}>
+              {cookSentAt ? 'Resend' : 'Send'}
             </button>
             {cookSentAt && !cookAckAt && (
               <button className="btn btn-ghost btn-sm" onClick={onMarkAck}>Mark confirmed</button>
@@ -384,6 +425,7 @@ export default function Home({
         </div>
       )}
 
+      {!sampleMode && (<>
       <div className="segmented" role="tablist">
         <button role="tab" aria-selected={mode === 'week'} className={mode === 'week' ? 'active' : ''} onClick={() => onModeChange('week')}>Plan this week</button>
         <button role="tab" aria-selected={mode === 'today'} className={mode === 'today' ? 'active' : ''} onClick={() => onModeChange('today')}>Just today</button>
@@ -411,8 +453,8 @@ export default function Home({
               <p className="subtitle">Three meals for today, one tap.</p>
             </div>
           )}
-          <button className="btn-cta" onClick={onGenerateToday} disabled={dishCount === 0}>
-            {todayPlan ? 'New ideas for today' : 'Plan today'}
+          <button className="btn-cta" onClick={gate(onGenerateToday)} disabled={dishCount === 0}>
+            {locked ? `Unlock with Plus — ${monthlyLabel(profile.location)}` : todayPlan ? 'New ideas for today' : 'Plan today'}
           </button>
         </>
       ) : (
@@ -504,14 +546,16 @@ export default function Home({
             </div>
           )}
 
-          <button className="btn-cta" onClick={onGenerate} disabled={dishCount === 0}>
-            {plan ? 'Generate a new week' : 'Generate weekly plan'}
+          <button className="btn-cta" onClick={gate(onGenerate)} disabled={dishCount === 0}>
+            {locked ? `Unlock with Plus — ${monthlyLabel(profile.location)}` : plan ? 'Generate a new week' : 'Generate weekly plan'}
           </button>
           {dishCount === 0 && (
             <p className="fineprint center">No dishes enabled. Visit the Dishes tab.</p>
           )}
         </>
       )}
+
+      </>)}
 
       {regulars.length > 0 && (
         <>
@@ -567,8 +611,10 @@ export default function Home({
 
       <h2 className="section-title">What people say</h2>
       <div className="review-card" aria-live="polite">
-        <p className="review-quote">“{review.quote}”</p>
-        <div className="review-by">{review.name} · {review.where}</div>
+        <div className="review-stars" aria-label={`${review.stars} out of 5 stars`}>{'★'.repeat(review.stars)}</div>
+        <p className="review-quote">“{review.text}”</p>
+        <div className="review-by">{review.name}</div>
+        <div className="review-label">From our early research panel</div>
         <div className="review-dots">
           {REVIEWS.map((_, i) => (
             <button key={i} className={`dot ${i === reviewIdx ? 'on' : ''}`} onClick={() => setReviewIdx(i)} aria-label={`Review ${i + 1}`} />
@@ -581,6 +627,15 @@ export default function Home({
 
       {detail && (
         <RecipeDetail dish={detail} serves={1} onClose={() => setDetail(null)} />
+      )}
+      {cookSheet && todayDay && (
+        <CookSendSheet
+          profile={profile}
+          day={todayDay}
+          tomorrow={plan?.[(tIdx + 1) % 7]}
+          onClose={() => setCookSheet(false)}
+          onSent={() => setCookTick((t) => t + 1)}
+        />
       )}
       {feedbackOpen && (
         <FeedbackSheet

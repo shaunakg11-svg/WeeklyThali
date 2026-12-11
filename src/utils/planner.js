@@ -119,6 +119,8 @@ const buildContext = (profile, opts = {}) => {
     styleSet: selected ? new Set(selected) : null,
     prefs: parseEatingPatterns(profile.eatingPatterns || ''),
     regulars: regularCounts(opts.history || []),
+    favorites: new Set(profile.favoriteDishes || []),
+    dayPrefs: profile.dayPreferences || {}, // { Fri: ['Pizza Night'], ... } from voice onboarding
   };
 };
 
@@ -179,6 +181,8 @@ const scoreCandidate = (dish, slot, dayIdx, day, recent, ctx, lastSeen = {}) => 
   if (style && sameDayMeals(day).some((m) => m.eatingStyle === style)) score -= 1.5;
 
   if (!isRecent && (ctx.regulars[dish.name] || 0) >= 2) score += REGULAR_BOOST;
+  if (!isRecent && ctx.favorites?.has(dish.name)) score += 3;
+  if ((ctx.dayPrefs?.[dayName] || []).includes(dish.name)) score += 20;
 
   score += Math.random() * 0.5;
   return score;

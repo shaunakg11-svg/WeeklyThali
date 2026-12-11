@@ -22,6 +22,9 @@ import {
   filterByMealType,
 } from './DishFilters';
 import { ProgressBar, PastelCard, Pill, StickyCTA, Wordmark } from './ui';
+import VoiceDishStep from './VoiceDishStep';
+import { monthlyLabel } from '../utils/currency';
+import { TRIAL_DAYS } from '../utils/trial';
 
 const CATEGORIES = ['breakfast', 'lunch', 'dinner', 'snack'];
 
@@ -49,13 +52,13 @@ const buildSteps = (data) => {
     steps.push('fastingPrompt');
     if (data.observesFasting) steps.push('fastingDays', 'fastingType');
   }
-  steps.push('eatOut', 'health', 'patterns', 'dishPool', 'groceryApp', 'done');
+  steps.push('eatOut', 'health', 'voice', 'groceryApp', 'done');
   return steps;
 };
 
-export default function Onboarding({ initial, onComplete }) {
+export default function Onboarding({ initial, onComplete, onSkipSetup }) {
   const [data, setData] = useState(() => ({ ...defaultProfile(), ...(initial || {}) }));
-  const [stepId, setStepId] = useState('name');
+  const [stepId, setStepId] = useState(initial?.userName ? 'location' : 'name');
   const [stylesTouched, setStylesTouched] = useState(false);
 
   // dish-pool step local state
@@ -65,6 +68,8 @@ export default function Onboarding({ initial, onComplete }) {
   const [poolDrawerOpen, setPoolDrawerOpen] = useState(false);
   const [customSheet, setCustomSheet] = useState(false);
   const [customForm, setCustomForm] = useState(blankCustom);
+  const [voiceDone, setVoiceDone] = useState(false);
+  const [matchedNames, setMatchedNames] = useState([]);
 
   const steps = useMemo(() => buildSteps(data), [data]);
   const stepIdx = Math.max(0, steps.indexOf(stepId));
@@ -239,9 +244,36 @@ export default function Onboarding({ initial, onComplete }) {
     setCustomSheet(false);
   };
 
+  // Voice result: keep matched dishes + everything in the chosen eating styles on; mark matches as favourites.
+  const applyVoice = ({ transcript, matchedNames: names, dayPreferences, eatOutDays }) => {
+    const all = allDishes(data);
+    const styles = new Set(data.eatingStyles || []);
+    const nameSet = new Set(names);
+    const enabled = all
+      .filter((d) => nameSet.has(d.name) || !d.eatingStyle || styles.size === 0 || styles.has(d.eatingStyle))
+      .map((d) => d.id);
+    const nights = { ...(data.eatOutNights || {}) };
+    eatOutDays.forEach((d) => { nights[d] = true; });
+    update({
+      eatingPatterns: transcript,
+      favoriteDishes: names,
+      dayPreferences,
+      eatOutNights: nights,
+      enabledDishIds: enabled,
+    });
+    setMatchedNames(names);
+    setVoiceDone(true);
+  };
+
+  const skipSetup = () => onSkipSetup && onSkipSetup({
+    ...data,
+    userName: data.userName.trim(),
+    eatingStyles: defaultStylesFor(data.location),
+  });
+
   const isFirst = stepId === 'name';
   const isLast = stepId === 'done';
-  const isSkippable = !isFirst && !isLast && !['diet', 'groceryApp', 'location'].includes(stepId) && !stepId.startsWith('member-');
+  const isSkippable = !isFirst && !isLast && !['diet', 'groceryApp', 'location', 'voice'].includes(stepId) && !stepId.startsWith('member-');
 
   const memberIdx = stepId.startsWith('member-') ? Number(stepId.split('-')[1]) : -1;
   const member = memberIdx >= 0 ? (data.familyMembers?.[memberIdx] || blankFamilyMember()) : null;
@@ -282,7 +314,7 @@ export default function Onboarding({ initial, onComplete }) {
 
         {stepId === 'location' && (
           <>
-            <h1 className="display">Where do you cook, {data.userName.trim()}?</h1>
+            <h1 className="display">Welcome, {data.userName.trim()}. Where do you cook?</h1>
             <p className="subtitle">We'll match grocery apps, prices and dishes to where you are.</p>
             <div className="onb-content pill-wrap">
               {LOCATIONS.map((l) => (
@@ -459,27 +491,35 @@ export default function Onboarding({ initial, onComplete }) {
           </>
         )}
 
-        {stepId === 'patterns' && (
+        {stepId === 'voice' && (
           <>
-            <h1 className="display">Anything else about how you eat?</h1>
-            <p className="subtitle">Optional. This layers on top of the styles you picked.</p>
-            <div className="onb-content">
-              <textarea
-                className="textarea"
-                rows={5}
-                value={data.eatingPatterns}
-                onChange={(e) => update({ eatingPatterns: e.target.value })}
-                placeholder="e.g. eggs on weekdays, poha on weekends, dal-chawal for dinner…"
+            <h1 className="display">Tell us what your family eats.</h1>
+            <p className="subtitle">Tap the mic and talk for 30 seconds.</p>
+            {!voiceDone && (
+              <VoiceDishStep
+                dishNames={allDishes(data).map((d) => d.name)}
+                langHint={data.location === 'india' ? 'en-IN' : 'en-US'}
+                matchedCount={matchedNames.length}
+                onResult={applyVoice}
+                onSkip={() => setVoiceDone(true)}
               />
-            </div>
-          </>
-        )}
-
-        {stepId === 'dishPool' && (
-          <>
-            <h1 className="display">Curate your dish pool</h1>
-            <p className="subtitle">Everything is on by default. Switch off anything you'd rather skip.</p>
+            )}
+            {voiceDone && (
             <div className="onb-content">
+              {matchedNames.length > 0 ? (
+                <div className="match-result">
+                  <div className="match-count">We matched {matchedNames.length} dish{matchedNames.length === 1 ? '' : 'es'} from what you said</div>
+                  <div className="pill-wrap pill-wrap-tight" style={{ marginTop: 8 }}>
+                    {matchedNames.slice(0, 12).map((n) => <span key={n} className="chip chip-style">★ {n}</span>)}
+                  </div>
+                  <button className="link-btn" onClick={() => { setVoiceDone(false); setMatchedNames([]); }} style={{ marginTop: 8 }}>Record again</button>
+                </div>
+              ) : (
+                <p className="fineprint" style={{ marginBottom: 10 }}>
+                  Refine below — everything is on by default.{' '}
+                  <button className="link-btn" onClick={() => setVoiceDone(false)}>Use voice instead</button>
+                </p>
+              )}
               <MealTypePills value={poolMealType} onChange={setPoolMealType} />
 
               <input
@@ -542,6 +582,7 @@ export default function Onboarding({ initial, onComplete }) {
               </div>
             </div>
 
+            )}
             <DishFiltersDrawer
               open={poolDrawerOpen}
               state={poolFilters}
@@ -571,15 +612,24 @@ export default function Onboarding({ initial, onComplete }) {
             <div className="onb-done-mark" aria-hidden>🥣</div>
             <h1 className="display">All set, {data.userName.trim()}.</h1>
             <p className="subtitle">Your first week is one tap away.</p>
+            <div className="trial-note">
+              {TRIAL_DAYS}-day free trial · no card needed<br />
+              Then Sopa Plus, {monthlyLabel(data.location)}
+            </div>
           </div>
         )}
       </div>
 
       <StickyCTA>
         {!isLast ? (
-          <button className="btn-cta" onClick={next} disabled={!stepValid()}>
-            Continue
-          </button>
+          <>
+            <button className="btn-cta" onClick={next} disabled={!stepValid()}>
+              Continue
+            </button>
+            {stepId === 'location' && onSkipSetup && (
+              <button className="skip-setup" onClick={skipSetup}>Skip setup, show me a week →</button>
+            )}
+          </>
         ) : (
           <button className="btn-cta" onClick={finish}>
             Start planning

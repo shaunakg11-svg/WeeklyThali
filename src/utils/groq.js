@@ -215,3 +215,121 @@ export const generateSundayBatch = async (dishNames = []) => {
     return fallback;
   }
 };
+
+// ---- Whisper: speech → text ----
+export const transcribeAudio = async (blob) => {
+  if (!hasKey()) throw new Error('No Groq key');
+  const ext = (blob.type || '').includes('mp4') ? 'mp4' : (blob.type || '').includes('ogg') ? 'ogg' : 'webm';
+  const form = new FormData();
+  form.append('file', blob, `voice.${ext}`);
+  form.append('model', 'whisper-large-v3-turbo');
+  form.append('response_format', 'json');
+  const res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${apiKey}` },
+    body: form,
+  });
+  if (!res.ok) throw new Error(`Whisper ${res.status}`);
+  const data = await res.json();
+  return (data.text || '').trim();
+};
+
+const tryParseJsonObject = (text) => {
+  if (!text) return null;
+  const fence = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const body = fence ? fence[1] : text;
+  const m = body.match(/\{[\s\S]*\}/);
+  if (!m) return null;
+  try { return JSON.parse(m[0]); } catch { return null; }
+};
+
+const DAY_KEYS = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
+
+// Local fallback: match dish names literally (case-insensitive) when there's no AI.
+const localDishMatch = (transcript, dishNames) => {
+  const t = transcript.toLowerCase();
+  const hits = dishNames.filter((n) => {
+    const key = n.toLowerCase().split(/[+(&]/)[0].trim();
+    return key.length > 2 && t.includes(key);
+  });
+  const eatOut = DAY_KEYS.filter((d) => new RegExp(`(eat|order|go)\\w*\\s+out[^.]*${d}|${d}[^.]*(eat|order|go)\\w*\\s+out`).test(t));
+  return { enabled_dish_names: hits, day_preferences: {}, eat_out_days: eatOut };
+};
+
+// Transcript → { enabled_dish_names, day_preferences: { monday: [...] }, eat_out_days: [...] }
+export const extractDishesFromTranscript = async (transcript, dishNames) => {
+  const text = (transcript || '').trim();
+  if (!text) return { enabled_dish_names: [], day_preferences: {}, eat_out_days: [] };
+  if (!hasKey()) return localDishMatch(text, dishNames);
+  try {
+    const out = await callGroq({
+      system: `Extract dish names mentioned in this household's eating patterns. Match to the Sopa dish database (list of ${dishNames.length} dish names provided). Also identify day-of-week preferences (e.g. 'Friday pizza', 'Sunday poha') and eat-out days. Return strict JSON: {"enabled_dish_names": [], "day_preferences": {"monday": [], "tuesday": [], "wednesday": [], "thursday": [], "friday": [], "saturday": [], "sunday": []}, "eat_out_days": []}. Only use names exactly as they appear in the database. Match loosely (e.g. "dal chawal" → "Dal Tadka + Rice", "pizza" → "Pizza Night"). Include similar dishes the family would plausibly eat only if clearly implied. Days lowercase. No prose.`,
+      user: `Dish database:\n${dishNames.join('\n')}\n\nWhat the household said:\n"${text}"`,
+      maxTokens: 1600,
+      temperature: 0.2,
+    });
+    const parsed = tryParseJsonObject(out);
+    if (!parsed) return localDishMatch(text, dishNames);
+    const valid = new Set(dishNames);
+    const clean = (arr) => (Array.isArray(arr) ? arr.filter((n) => valid.has(n)) : []);
+    const dayPrefs = {};
+    DAY_KEYS.forEach((d) => {
+      const v = clean(parsed.day_preferences?.[d]);
+      if (v.length) dayPrefs[d] = v;
+    });
+    return {
+      enabled_dish_names: clean(parsed.enabled_dish_names),
+      day_preferences: dayPrefs,
+      eat_out_days: (parsed.eat_out_days || []).map((d) => String(d).toLowerCase()).filter((d) => DAY_KEYS.includes(d)),
+    };
+  } catch {
+    return localDishMatch(text, dishNames);
+  }
+};
+
+// ---- Cook message check: native script → romanised + English meaning ----
+export const transliterateMessage = async (nativeText, language) => {
+  if (!nativeText || language === 'English' || !hasKey()) return { transliteration: '', english: '' };
+  try {
+    const out = await callGroq({
+      system: `You help an employer check a WhatsApp message written in ${language} before it is sent to their cook. Return strict JSON: {"transliteration": "the message in Latin script (romanised ${language}), line by line", "english": "a faithful English back-translation, line by line"}. Keep URLs and emoji as-is. No prose.`,
+      user: nativeText,
+      maxTokens: 1400,
+      temperature: 0.2,
+    });
+    const parsed = tryParseJsonObject(out) || {};
+    return { transliteration: String(parsed.transliteration || ''), english: String(parsed.english || '') };
+  } catch {
+    return { transliteration: '', english: '' };
+  }
+};
+
+// ---- Groq TTS (English only on Groq today). Returns a Blob or throws. ----
+// playai-tts was retired by Groq; Orpheus needs the org admin to accept its terms in the Groq console.
+const TTS_MODELS = [
+  { model: 'playai-tts', voice: 'Fritz-PlayAI' },
+  { model: 'canopylabs/orpheus-v1-english', voice: 'autumn' },
+];
+
+export const groqSpeech = async (text) => {
+  if (!hasKey()) throw new Error('No Groq key');
+  let lastErr = null;
+  for (const { model, voice } of TTS_MODELS) {
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      const res = await fetch('https://api.groq.com/openai/v1/audio/speech', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+        body: JSON.stringify({ model, voice, input: text.slice(0, 1000), response_format: 'wav' }),
+      });
+      if (!res.ok) throw new Error(`TTS ${model} ${res.status}`);
+      // eslint-disable-next-line no-await-in-loop
+      const blob = await res.blob();
+      if (blob.size > 1000) return blob;
+      throw new Error('empty audio');
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr || new Error('TTS unavailable');
+};

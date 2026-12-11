@@ -11,8 +11,10 @@ import {
 } from '../utils/profile';
 import { LOCATIONS, appsForLocation, locationLabel } from '../data/groceryApps';
 import { visibleStyles } from '../data/eatingStyles';
-import { pricePerMonth } from '../utils/currency';
-import { cookFeatureEnabled, cookReady, sendMenuToCook } from '../utils/cook';
+import { planPrice, savingsLine } from '../utils/currency';
+import { cookFeatureEnabled, cookReady } from '../utils/cook';
+import { DELIVERY_METHODS, getDeliveryMethods, saveDeliveryMethods } from '../utils/cookDelivery';
+import CookSendSheet from './CookSendSheet';
 import { gcalConfigured, gcalConnected, connectGcal, disconnectGcal } from '../utils/gcal';
 import { todayIndex } from '../utils/planner';
 import { PastelCard, Pill } from './ui';
@@ -83,7 +85,6 @@ const SECTION_IDS = [
   'settings',
 ];
 
-const WAITLIST_EMAIL = 'shaunakg11@gmail.com';
 const SEND_TIMES = ['07:00', '08:00', '09:00'];
 
 const allCollapsed = () =>
@@ -111,7 +112,7 @@ const AccordionSection = ({ id, title, isOpen, onToggle, children }) => (
   </div>
 );
 
-export default function Profile({ profile, onChange, onResetOnboarding }) {
+export default function Profile({ profile, onChange, onResetOnboarding, trial = {}, onOpenPaywall }) {
   const [open, setOpen] = useState(allCollapsed);
 
   // Dish-pool local state
@@ -176,16 +177,22 @@ export default function Profile({ profile, onChange, onResetOnboarding }) {
   const cook = { ...blankCook(), ...(profile.cook || {}) };
   const updateCook = (patch) => update({ cook: { ...cook, ...patch } });
 
-  const testSendToCook = async () => {
-    const plan = getPlan();
-    const day = plan?.[todayIndex()];
-    if (!day) {
-      setCookMsg('Generate a weekly plan first.');
+  const [methods, setMethods] = useState(getDeliveryMethods);
+  const [cookSheet, setCookSheet] = useState(null); // null | { only, preview }
+  const toggleMethod = (id) => {
+    const next = methods.includes(id) ? methods.filter((m) => m !== id) : [...methods, id];
+    const safe = next.length ? next : ['text'];
+    setMethods(safe);
+    saveDeliveryMethods(safe);
+  };
+  const planToday = () => getPlan()?.[todayIndex()];
+  const openCookSheet = (opts) => {
+    if (!planToday()) {
+      setCookMsg('Generate a weekly plan first — previews use today\'s menu.');
       return;
     }
-    setCookMsg('Translating…');
-    await sendMenuToCook(profile, day);
-    setCookMsg('Opened WhatsApp.');
+    setCookMsg('');
+    setCookSheet(opts);
   };
 
   const onConnectCalendar = async () => {
@@ -207,8 +214,6 @@ export default function Profile({ profile, onChange, onResetOnboarding }) {
     update({ googleCalendar: false });
   };
 
-  const waitlistHref = `mailto:${WAITLIST_EMAIL}?subject=${encodeURIComponent(`Sopa waitlist — ${locationLabel(profile.location)}`)}`
-    + `&body=${encodeURIComponent(`Hi! Please add me to the Sopa waitlist.\n\nName: ${profile.userName || ''}\nLocation: ${locationLabel(profile.location)}`)}`;
 
   const refreshHistory = () => setHistory(getLeftoverHistory());
 
@@ -786,12 +791,31 @@ export default function Profile({ profile, onChange, onResetOnboarding }) {
                 aria-label="Custom send time"
               />
             </div>
+            <label className="label">Delivery method</label>
+            <div className="pill-wrap">
+              {DELIVERY_METHODS.map((m) => (
+                <Pill key={m.id} active={methods.includes(m.id)} onClick={() => toggleMethod(m.id)}>
+                  <span aria-hidden>{m.icon}</span> {m.label}
+                </Pill>
+              ))}
+            </div>
+            <div className="fineprint" style={{ marginTop: 6 }}>
+              Voice notes use Groq for English; other languages use your phone's built-in voices.
+              PDFs are one page in {cook.language}, ready to print.
+            </div>
+
+            <div className="preview-row">
+              <button type="button" className="btn btn-secondary btn-sm" disabled={!cookReady(profile)} onClick={() => openCookSheet({ only: 'text', preview: true })}>Preview message</button>
+              <button type="button" className="btn btn-secondary btn-sm" disabled={!cookReady(profile)} onClick={() => openCookSheet({ only: 'voice', preview: true })}>Preview voice</button>
+              <button type="button" className="btn btn-secondary btn-sm" disabled={!cookReady(profile)} onClick={() => openCookSheet({ only: 'pdf', preview: true })}>Preview PDF</button>
+            </div>
+
             <button
               type="button"
               className="btn btn-primary btn-block"
               style={{ marginTop: 14 }}
               disabled={!cookReady(profile)}
-              onClick={testSendToCook}
+              onClick={() => openCookSheet({ only: null, preview: false })}
             >
               Send today's menu to cook
             </button>
@@ -803,32 +827,45 @@ export default function Profile({ profile, onChange, onResetOnboarding }) {
         )}
 
         <AccordionSection id="plan" title="Your plan" isOpen={open.plan} onToggle={toggleOpen}>
-          <div className="tier-list">
-            <div className="tier tier-current">
-              <div>
-                <div className="tier-name">Free <span className="badge badge-accent">Current</span></div>
-                <div className="tier-sub">Every feature, while we're in beta.</div>
+          <div className="tier tier-current">
+            <div>
+              <div className="tier-name">
+                Sopa Plus{' '}
+                {trial.plus ? <span className="badge badge-accent">Active</span>
+                  : trial.locked ? <span className="badge badge-accent">Trial ended</span>
+                    : <span className="badge badge-soft">Free trial</span>}
               </div>
-              <div className="tier-price">{pricePerMonth(profile, 'free')}</div>
-            </div>
-            <div className="tier">
-              <div>
-                <div className="tier-name">Plus <span className="badge badge-soft">Coming soon</span></div>
-                <div className="tier-sub">Smarter planning, nutrition goals, priority AI.</div>
+              <div className="tier-sub">
+                {trial.plus ? 'Thanks for supporting Sopa.'
+                  : trial.locked ? 'Upgrade to keep generating plans.'
+                    : trial.started ? `${trial.daysLeft} day${trial.daysLeft === 1 ? '' : 's'} or ${trial.generationsLeft} plans left · no card needed`
+                      : '7 days or 20 plans, no card needed.'}
               </div>
-              <div className="tier-price">{pricePerMonth(profile, 'plus')}</div>
-            </div>
-            <div className="tier">
-              <div>
-                <div className="tier-name">Household <span className="badge badge-soft">Coming soon</span></div>
-                <div className="tier-sub">Shared lists, multiple cooks, family profiles.</div>
-              </div>
-              <div className="tier-price">{pricePerMonth(profile, 'household')}</div>
             </div>
           </div>
-          <a className="btn btn-secondary btn-block" href={waitlistHref} style={{ marginTop: 12 }}>
-            Join the waitlist
-          </a>
+          <div className="tier-list" style={{ marginTop: 10 }}>
+            <div className="tier">
+              <div>
+                <div className="tier-name">Annual <span className="badge badge-soft">Save {planPrice(profile.location, 'annual').savingsPct}%</span></div>
+                <div className="tier-sub">{planPrice(profile.location, 'annual').perMonthLabel}</div>
+              </div>
+              <div className="tier-price">{planPrice(profile.location, 'annual').label}</div>
+            </div>
+            <div className="tier">
+              <div>
+                <div className="tier-name">Monthly</div>
+                <div className="tier-sub">Cancel anytime</div>
+              </div>
+              <div className="tier-price">{planPrice(profile.location, 'monthly').label}</div>
+            </div>
+          </div>
+          <div className="fineprint" style={{ marginTop: 8 }}>Students get 50% off either plan.</div>
+          <div className="savings-banner" style={{ marginTop: 12 }}>{savingsLine(profile.location)}</div>
+          {!trial.plus && (
+            <button type="button" className="btn btn-primary btn-block" onClick={onOpenPaywall} style={{ marginTop: 12 }}>
+              Start Plus
+            </button>
+          )}
         </AccordionSection>
 
         {/* 12. Settings */}
@@ -849,6 +886,17 @@ export default function Profile({ profile, onChange, onResetOnboarding }) {
           </div>
         </AccordionSection>
       </div>
+
+      {cookSheet && planToday() && (
+        <CookSendSheet
+          profile={profile}
+          day={planToday()}
+          tomorrow={getPlan()?.[(todayIndex() + 1) % 7]}
+          only={cookSheet.only}
+          preview={cookSheet.preview}
+          onClose={() => setCookSheet(null)}
+        />
+      )}
 
       {sheet && (
         <div className="sheet-backdrop" onClick={() => setSheet(false)}>
