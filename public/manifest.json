@@ -1,16 +1,16 @@
 {
-  "short_name": "WeeklyThali",
-  "name": "WeeklyThali — Indian Meal Planner",
-  "description": "Plan your week of Indian meals with prep timeline and grocery lists",
+  "short_name": "Sopa",
+  "name": "Sopa — Plan your week. Eat well.",
+  "description": "Weekly meal plans for Indian and Indian-American households, with prep timelines and one-tap grocery lists.",
   "icons": [
     { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
   ],
-  "start_url": ".",
+  "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "orientation": "portrait",
   "theme_color": "#1a3c2b",
-  "background_color": "#f7f3ec",
+  "background_color": "#faf8f4",
   "gcm_sender_id": "",
   "permissions": ["notifications"]
 }

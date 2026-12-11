@@ -3,11 +3,19 @@ import {
   DIET_OPTIONS,
   HEALTH_OPTIONS,
   FASTING_TYPES,
-  GROCERY_APPS,
   GENDER_OPTIONS,
+  COOK_LANGUAGES,
   blankFamilyMember,
+  blankCook,
   allDishes,
 } from '../utils/profile';
+import { LOCATIONS, appsForLocation, locationLabel } from '../data/groceryApps';
+import { visibleStyles } from '../data/eatingStyles';
+import { pricePerMonth } from '../utils/currency';
+import { cookFeatureEnabled, cookReady, sendMenuToCook } from '../utils/cook';
+import { gcalConfigured, gcalConnected, connectGcal, disconnectGcal } from '../utils/gcal';
+import { todayIndex } from '../utils/planner';
+import { PastelCard, Pill } from './ui';
 import { DAYS } from '../utils/planner';
 import {
   requestNotificationPermission,
@@ -20,6 +28,7 @@ import {
   getLeftoverHistory,
   upsertLeftoverEntry,
   getPlan,
+  saveGcalEvents,
 } from '../utils/storage';
 
 const CATEGORIES = ['breakfast', 'lunch', 'dinner', 'snack'];
@@ -57,6 +66,8 @@ const dateLabel = (dk) => {
 
 const SECTION_IDS = [
   'account',
+  'location',
+  'styles',
   'diet',
   'family',
   'fasting',
@@ -67,8 +78,13 @@ const SECTION_IDS = [
   'calendar',
   'prep',
   'leftovers',
+  'cook',
+  'plan',
   'settings',
 ];
+
+const WAITLIST_EMAIL = 'shaunakg11@gmail.com';
+const SEND_TIMES = ['07:00', '08:00', '09:00'];
 
 const allCollapsed = () =>
   SECTION_IDS.reduce((acc, id) => { acc[id] = false; return acc; }, {});
@@ -114,9 +130,14 @@ export default function Profile({ profile, onChange, onResetOnboarding }) {
   const toggleOpen = (id) => setOpen((o) => ({ ...o, [id]: !o[id] }));
 
   // ---- handlers ----
-  const togglePrepNotifications = async () => {
-    if (profile.prepNotifications) {
-      update({ prepNotifications: false });
+  const [calMsg, setCalMsg] = useState('');
+  const [calOn, setCalOn] = useState(gcalConnected());
+  const [cookMsg, setCookMsg] = useState('');
+
+  // Turn a notification-backed setting on (asking permission first) or off.
+  const toggleNotifSetting = async (key) => {
+    if (profile[key]) {
+      update({ [key]: false });
       setNotifMessage('');
       return;
     }
@@ -130,9 +151,64 @@ export default function Profile({ profile, onChange, onResetOnboarding }) {
       setNotifMessage('Permission denied. Enable notifications in your browser settings to use this.');
       return;
     }
-    update({ prepNotifications: true });
+    update({ [key]: true });
     setNotifMessage('');
   };
+
+  const chooseLocation = (loc) => {
+    const apps = appsForLocation(loc);
+    update({
+      location: loc,
+      groceryApp: apps.some((a) => a.id === profile.groceryApp) ? profile.groceryApp : apps[0].id,
+    });
+  };
+
+  const toggleStyle = (id) => {
+    const cur = profile.eatingStyles || [];
+    update({ eatingStyles: cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id] });
+  };
+
+  const toggleEatOutNight = (day) => {
+    const nights = { ...(profile.eatOutNights || {}), [day]: !profile.eatOutNights?.[day] };
+    update({ eatOutNights: nights, eatOutPerWeek: Object.values(nights).filter(Boolean).length });
+  };
+
+  const cook = { ...blankCook(), ...(profile.cook || {}) };
+  const updateCook = (patch) => update({ cook: { ...cook, ...patch } });
+
+  const testSendToCook = async () => {
+    const plan = getPlan();
+    const day = plan?.[todayIndex()];
+    if (!day) {
+      setCookMsg('Generate a weekly plan first.');
+      return;
+    }
+    setCookMsg('Translating…');
+    await sendMenuToCook(profile, day);
+    setCookMsg('Opened WhatsApp.');
+  };
+
+  const onConnectCalendar = async () => {
+    setCalMsg('');
+    try {
+      await connectGcal();
+      setCalOn(true);
+      update({ googleCalendar: true });
+      setCalMsg('Connected. Eat-out events show on Home.');
+    } catch (e) {
+      setCalMsg(e.message);
+    }
+  };
+
+  const onDisconnectCalendar = () => {
+    disconnectGcal();
+    saveGcalEvents({ fetchedAt: 0, events: [], overrides: {} });
+    setCalOn(false);
+    update({ googleCalendar: false });
+  };
+
+  const waitlistHref = `mailto:${WAITLIST_EMAIL}?subject=${encodeURIComponent(`Sopa waitlist — ${locationLabel(profile.location)}`)}`
+    + `&body=${encodeURIComponent(`Hi! Please add me to the Sopa waitlist.\n\nName: ${profile.userName || ''}\nLocation: ${locationLabel(profile.location)}`)}`;
 
   const refreshHistory = () => setHistory(getLeftoverHistory());
 
@@ -241,6 +317,11 @@ export default function Profile({ profile, onChange, onResetOnboarding }) {
       kcal: Number(form.kcal) || 300,
       protein: Number(form.protein) || 8,
       diet: form.diet,
+      mainIngredient: 'mixed',
+      proteinHeavy: false,
+      carbHeavy: false,
+      cuisine: 'indian',
+      eatingStyle: null,
     };
     onChange({
       ...profile,
@@ -287,6 +368,36 @@ export default function Profile({ profile, onChange, onResetOnboarding }) {
               >
                 {g.label}
               </div>
+            ))}
+          </div>
+        </AccordionSection>
+
+        <AccordionSection id="location" title={`Where you cook · ${locationLabel(profile.location)}`} isOpen={open.location} onToggle={toggleOpen}>
+          <div className="pill-wrap">
+            {LOCATIONS.map((l) => (
+              <Pill key={l.id} active={profile.location === l.id} onClick={() => chooseLocation(l.id)}>
+                <span aria-hidden>{l.flag}</span> {l.label}
+              </Pill>
+            ))}
+          </div>
+          <div className="fineprint" style={{ marginTop: 10 }}>
+            Sets your grocery apps and prices. Cook WhatsApp is available in India.
+          </div>
+        </AccordionSection>
+
+        <AccordionSection id="styles" title="How your household eats" isOpen={open.styles} onToggle={toggleOpen}>
+          <p className="fineprint" style={{ marginTop: 0 }}>Pick a mix. The planner rotates through every style you choose.</p>
+          <div className="pastel-grid">
+            {visibleStyles(profile.location, profile.eatingStyles).map((st, i) => (
+              <PastelCard
+                key={st.id}
+                index={i}
+                icon={st.emoji}
+                label={st.label}
+                sub={st.desc}
+                active={(profile.eatingStyles || []).includes(st.id)}
+                onClick={() => toggleStyle(st.id)}
+              />
             ))}
           </div>
         </AccordionSection>
@@ -451,22 +562,14 @@ export default function Profile({ profile, onChange, onResetOnboarding }) {
           </div>
         </AccordionSection>
 
-        {/* 6. Eat-out frequency */}
-        <AccordionSection id="eatOut" title="Eat-out frequency" isOpen={open.eatOut} onToggle={toggleOpen}>
-          <div className="slider-readout">
-            {profile.eatOutPerWeek} {profile.eatOutPerWeek === 1 ? 'time' : 'times'} / week
+        {/* 6. Eat-out nights */}
+        <AccordionSection id="eatOut" title="Eat-out nights" isOpen={open.eatOut} onToggle={toggleOpen}>
+          <div className="pill-wrap">
+            {DAYS.map((d) => (
+              <Pill key={d} active={!!profile.eatOutNights?.[d]} onClick={() => toggleEatOutNight(d)}>{d}</Pill>
+            ))}
           </div>
-          <input
-            className="slider"
-            type="range"
-            min={0}
-            max={7}
-            value={profile.eatOutPerWeek}
-            onChange={(e) => update({ eatOutPerWeek: Number(e.target.value) })}
-          />
-          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--muted)', marginTop: 8 }}>
-            <span>0</span><span>7</span>
-          </div>
+          <div className="fineprint" style={{ marginTop: 10 }}>The planner leaves these dinners free.</div>
         </AccordionSection>
 
         {/* 7. My Dish Pool */}
@@ -524,7 +627,7 @@ export default function Profile({ profile, onChange, onResetOnboarding }) {
         {/* 8. Grocery app */}
         <AccordionSection id="grocery" title="Grocery app" isOpen={open.grocery} onToggle={toggleOpen}>
           <div className="option-grid">
-            {GROCERY_APPS.map((g) => (
+            {appsForLocation(profile.location).map((g) => (
               <div
                 key={g.id}
                 className={`option-pill ${profile.groceryApp === g.id ? 'selected' : ''}`}
@@ -540,40 +643,69 @@ export default function Profile({ profile, onChange, onResetOnboarding }) {
         </AccordionSection>
 
         {/* 9. Calendar */}
-        <AccordionSection id="calendar" title="Calendar" isOpen={open.calendar} onToggle={toggleOpen}>
-          <div className="toggle-row">
-            <div>
-              <div className="toggle-row-label">Google Calendar</div>
-              <div className="toggle-row-sub">Sync planned meals (coming soon)</div>
-            </div>
-            <div
-              className={`toggle ${profile.googleCalendar ? 'on' : ''}`}
-              onClick={() => update({ googleCalendar: !profile.googleCalendar })}
-            />
-          </div>
+        <AccordionSection id="calendar" title="Google Calendar" isOpen={open.calendar} onToggle={toggleOpen}>
+          <p className="fineprint" style={{ marginTop: 0 }}>
+            We read the next 7 days and look for dinners, restaurants, trips and vacations, then skip those meals.
+            Read-only — we never write to your calendar.
+          </p>
+          {!gcalConfigured() ? (
+            <div className="fineprint">Calendar sync isn't configured on this deployment yet.</div>
+          ) : calOn ? (
+            <button type="button" className="btn btn-ghost btn-block" onClick={onDisconnectCalendar}>Disconnect Google Calendar</button>
+          ) : (
+            <button type="button" className="btn btn-secondary btn-block" onClick={onConnectCalendar}>Connect Google Calendar</button>
+          )}
+          {calMsg && <div className="fineprint" style={{ marginTop: 8 }}>{calMsg}</div>}
         </AccordionSection>
 
-        {/* 10. Prep Reminders */}
-        <AccordionSection id="prep" title="Prep Reminders" isOpen={open.prep} onToggle={toggleOpen}>
+        {/* 10. Reminders */}
+        <AccordionSection id="prep" title="Reminders" isOpen={open.prep} onToggle={toggleOpen}>
           <div className="toggle-row">
             <div>
-              <div className="toggle-row-label">Enable daily prep notifications</div>
-              <div className="toggle-row-sub">
-                Overnight prep nudge at 8 PM, same-day cook nudge at 8 AM.
-              </div>
+              <div className="toggle-row-label">Breakfast nudge</div>
+              <div className="toggle-row-sub">Today's 3 meals at breakfast time.</div>
+            </div>
+            <div
+              className={`toggle ${profile.breakfastNudge ? 'on' : ''}`}
+              onClick={() => toggleNotifSetting('breakfastNudge')}
+            />
+          </div>
+          {profile.breakfastNudge && (
+            <input
+              className="input"
+              type="time"
+              value={profile.breakfastTime || '07:30'}
+              onChange={(e) => update({ breakfastTime: e.target.value })}
+              aria-label="Breakfast time"
+            />
+          )}
+          <div className="toggle-row">
+            <div>
+              <div className="toggle-row-label">Prep reminders</div>
+              <div className="toggle-row-sub">Overnight prep at 8 PM, long-cook heads-up at 8 AM.</div>
             </div>
             <div
               className={`toggle ${profile.prepNotifications ? 'on' : ''}`}
-              onClick={togglePrepNotifications}
+              onClick={() => toggleNotifSetting('prepNotifications')}
+            />
+          </div>
+          <div className="toggle-row">
+            <div>
+              <div className="toggle-row-label">10 PM check-in</div>
+              <div className="toggle-row-sub">"Did you cook today's plan?" — helps Sopa learn your regulars.</div>
+            </div>
+            <div
+              className={`toggle ${profile.eodCheck ? 'on' : ''}`}
+              onClick={() => toggleNotifSetting('eodCheck')}
             />
           </div>
           <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 12, lineHeight: 1.5 }}>
-            Notifications work when WeeklyThali is added to your home screen as an app and given
-            notification permission. They won't work in normal browser tabs.
+            Reminders fire while Sopa is open or running as an installed app with notification
+            permission. They can't arrive when the app is fully closed.
           </div>
-          {!installedAsApp() && profile.prepNotifications && (
+          {!installedAsApp() && (profile.prepNotifications || profile.breakfastNudge || profile.eodCheck) && (
             <div style={{ fontSize: 11, color: '#a13a2b', marginTop: 8 }}>
-              Tip: install WeeklyThali via the Home banner so notifications can fire when the tab is closed.
+              Tip: install Sopa from the Home banner so reminders work more reliably.
             </div>
           )}
           {notifMessage && (
@@ -624,6 +756,79 @@ export default function Profile({ profile, onChange, onResetOnboarding }) {
               </div>
             </div>
           ))}
+        </AccordionSection>
+
+        {cookFeatureEnabled(profile) && (
+          <AccordionSection id="cook" title="Your cook" isOpen={open.cook} onToggle={toggleOpen}>
+            <p className="fineprint" style={{ marginTop: 0 }}>
+              Send today's menu to your cook on WhatsApp, translated into their language, with recipe videos.
+            </p>
+            <label className="label">Name</label>
+            <input className="input" value={cook.name} onChange={(e) => updateCook({ name: e.target.value })} placeholder="e.g. Sunita" />
+            <label className="label">WhatsApp number (with country code)</label>
+            <input className="input" type="tel" inputMode="tel" value={cook.phone} onChange={(e) => updateCook({ phone: e.target.value })} placeholder="+91 98765 43210" />
+            <label className="label">Language</label>
+            <select className="input" value={cook.language} onChange={(e) => updateCook({ language: e.target.value })}>
+              {COOK_LANGUAGES.map((l) => <option key={l} value={l}>{l}</option>)}
+            </select>
+            <label className="label">Send time</label>
+            <div className="pill-wrap">
+              {SEND_TIMES.map((t) => (
+                <Pill key={t} active={cook.sendTime === t} onClick={() => updateCook({ sendTime: t })}>
+                  {Number(t.slice(0, 2))} AM
+                </Pill>
+              ))}
+              <input
+                className="input input-inline"
+                type="time"
+                value={cook.sendTime}
+                onChange={(e) => updateCook({ sendTime: e.target.value })}
+                aria-label="Custom send time"
+              />
+            </div>
+            <button
+              type="button"
+              className="btn btn-primary btn-block"
+              style={{ marginTop: 14 }}
+              disabled={!cookReady(profile)}
+              onClick={testSendToCook}
+            >
+              Send today's menu to cook
+            </button>
+            {cookMsg && <div className="fineprint" style={{ marginTop: 8 }}>{cookMsg}</div>}
+            <div className="fineprint" style={{ marginTop: 8 }}>
+              At send time you'll get a reminder with a "Send to cook" button (turn on notifications under Reminders).
+            </div>
+          </AccordionSection>
+        )}
+
+        <AccordionSection id="plan" title="Your plan" isOpen={open.plan} onToggle={toggleOpen}>
+          <div className="tier-list">
+            <div className="tier tier-current">
+              <div>
+                <div className="tier-name">Free <span className="badge badge-accent">Current</span></div>
+                <div className="tier-sub">Every feature, while we're in beta.</div>
+              </div>
+              <div className="tier-price">{pricePerMonth(profile, 'free')}</div>
+            </div>
+            <div className="tier">
+              <div>
+                <div className="tier-name">Plus <span className="badge badge-soft">Coming soon</span></div>
+                <div className="tier-sub">Smarter planning, nutrition goals, priority AI.</div>
+              </div>
+              <div className="tier-price">{pricePerMonth(profile, 'plus')}</div>
+            </div>
+            <div className="tier">
+              <div>
+                <div className="tier-name">Household <span className="badge badge-soft">Coming soon</span></div>
+                <div className="tier-sub">Shared lists, multiple cooks, family profiles.</div>
+              </div>
+              <div className="tier-price">{pricePerMonth(profile, 'household')}</div>
+            </div>
+          </div>
+          <a className="btn btn-secondary btn-block" href={waitlistHref} style={{ marginTop: 12 }}>
+            Join the waitlist
+          </a>
         </AccordionSection>
 
         {/* 12. Settings */}

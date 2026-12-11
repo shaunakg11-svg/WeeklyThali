@@ -1,8 +1,9 @@
-// Default dish pool. Categorized into breakfast | lunch | dinner | snack.
-// fasting=true means vrat-friendly. diet: 'veg' | 'egg' | 'nonveg'.
-// kcal & protein are rough averages per serving (Indian portions).
-// tags: { mainIngredient, proteinHeavy, carbHeavy, courseType, region, prepDayOffset }
-//   drive anti-clash planner rules and prep notifications.
+// Sopa dish database — Indian + Western/American, unified by eating style.
+// Each dish: name, cuisine ('indian' | 'american' | 'fusion'), eatingStyle (see eatingStyles.js),
+// category (breakfast | lunch | dinner | snack), prep (min), fasting, groceries, kcal, protein,
+// diet ('veg' | 'egg' | 'nonveg'), mainIngredient, proteinHeavy, carbHeavy, courseType, region,
+// prepDayOffset (-1 = needs prep the night before).
+// IDs are sequential: never reorder existing entries, only append — saved profiles reference them.
 let id = 0;
 const D = (name, category, prep, fasting, groceries, kcal, protein, diet = 'veg', tags = {}) => ({
   id: `seed-${++id}`,
@@ -20,9 +21,45 @@ const D = (name, category, prep, fasting, groceries, kcal, protein, diet = 'veg'
   courseType: tags.courseType || 'Sabji',
   region: tags.region || 'North Indian',
   prepDayOffset: tags.prepDayOffset || 0,
+  cuisine: tags.cuisine || 'indian',
+  eatingStyle: tags.style || null,
 });
 
-const dishes = [
+// Western helper — same shape, style + cuisine required.
+const W = (name, category, prep, groceries, kcal, protein, diet, style, tags = {}) =>
+  D(name, category, prep, false, groceries, kcal, protein, diet, {
+    region: tags.cuisine === 'fusion' ? 'Fusion' : 'Western',
+    cuisine: 'american',
+    style,
+    ...tags,
+  });
+
+const WEEKEND_BREAKFAST = new Set([
+  'Poha', 'Aloo Paratha', 'Paneer Paratha', 'Mooli Paratha', 'Upma', 'Misal Pav', 'Pav Bhaji',
+  'Chole Kulche', 'Bedmi Puri + Aloo Sabzi', 'Vada Pav', 'Masala Dosa', 'Medu Vada', 'Pongal', 'Thalipeeth',
+]);
+const EASY_BREAKFAST = new Set([
+  'Vegetable Sandwich', 'Banana Oats', 'Muesli & Curd', 'Anda Bhurji', 'Boiled Eggs', 'Masala Omelette',
+]);
+const HEALTH = new Set([
+  'Sprouts Salad', 'Fruit Chaat', 'Sprouts Chaat', 'Coconut Water', 'Roasted Chana', 'Makhana',
+]);
+const COMFORT = new Set([
+  'Samosa', 'Kachori', 'Pakora', 'Onion Bhaji', 'Spring Roll', 'Pani Puri', 'Bhel Puri', 'Sev Puri',
+  'Dahi Puri', 'Dabeli', 'Kathi Roll',
+]);
+
+const styleFor = (d) => {
+  if (d.eatingStyle) return d.eatingStyle;
+  if (d.fasting) return 'fasting';
+  if (WEEKEND_BREAKFAST.has(d.name)) return 'weekend';
+  if (EASY_BREAKFAST.has(d.name)) return 'easy-breakfast';
+  if (HEALTH.has(d.name)) return 'health';
+  if (COMFORT.has(d.name)) return 'comfort';
+  return 'traditional-indian';
+};
+
+const raw = [
   // ---------- BREAKFAST ----------
   D('Poha', 'breakfast', 15, false, ['poha', 'onion', 'peanuts', 'curry leaves', 'lemon', 'green chilli'], 220, 6, 'veg', { mainIngredient: 'rice', carbHeavy: true, courseType: 'Rice', region: 'Maharashtrian' }),
   D('Aloo Paratha', 'breakfast', 30, false, ['wheat flour', 'potato', 'green chilli', 'coriander', 'ghee'], 280, 7, 'veg', { mainIngredient: 'potato', carbHeavy: true, courseType: 'Bread', region: 'Punjabi' }),
@@ -156,6 +193,63 @@ const dishes = [
   D('Coconut Water', 'snack', 2, false, ['coconut water'], 60, 1, 'veg', { mainIngredient: 'coconut', courseType: 'Drink', region: 'South Indian' }),
   D('Filter Coffee', 'snack', 8, false, ['coffee powder', 'milk', 'sugar'], 110, 4, 'veg', { mainIngredient: 'coffee', courseType: 'Drink', region: 'South Indian' }),
   D('Chai & Biscuits', 'snack', 8, false, ['tea', 'milk', 'sugar', 'biscuits'], 180, 4, 'veg', { mainIngredient: 'tea', courseType: 'Drink', region: 'North Indian' }),
+
+  // ================= WESTERN / NRI-REALISTIC =================
+  // ---------- BREAKFAST ----------
+  W('Avocado Toast', 'breakfast', 10, ['bread', 'avocado', 'lemon', 'chilli flakes'], 300, 8, 'veg', 'easy-breakfast', { mainIngredient: 'bread', carbHeavy: true, courseType: 'Sandwich' }),
+  W('Scrambled Eggs + Toast', 'breakfast', 10, ['eggs', 'bread', 'butter', 'milk'], 340, 18, 'egg', 'easy-breakfast', { mainIngredient: 'eggs', proteinHeavy: true, courseType: 'Sandwich' }),
+  W('Oatmeal with Berries', 'breakfast', 8, ['oats', 'milk', 'berries', 'honey'], 280, 9, 'veg', 'easy-breakfast', { mainIngredient: 'oats', courseType: 'Bowl' }),
+  W('Greek Yogurt Bowl', 'breakfast', 5, ['greek yogurt', 'berries', 'granola', 'honey'], 290, 18, 'veg', 'health', { mainIngredient: 'yogurt', proteinHeavy: true, courseType: 'Bowl' }),
+  W('Overnight Oats', 'breakfast', 5, ['oats', 'milk', 'chia seeds', 'banana', 'peanut butter'], 330, 12, 'veg', 'easy-breakfast', { mainIngredient: 'oats', courseType: 'Bowl', prepDayOffset: -1 }),
+  W('Breakfast Burrito', 'breakfast', 15, ['tortilla', 'eggs', 'black beans', 'cheese', 'salsa'], 450, 22, 'egg', 'easy-breakfast', { mainIngredient: 'eggs', proteinHeavy: true, carbHeavy: true, courseType: 'Sandwich' }),
+  W('Protein Pancakes', 'breakfast', 15, ['oats', 'eggs', 'banana', 'protein powder', 'maple syrup'], 380, 25, 'egg', 'health', { mainIngredient: 'oats', proteinHeavy: true, courseType: 'Bread' }),
+  W('Omelette + Toast', 'breakfast', 10, ['eggs', 'bread', 'onion', 'bell pepper', 'cheese'], 360, 20, 'egg', 'easy-breakfast', { mainIngredient: 'eggs', proteinHeavy: true, courseType: 'Sandwich' }),
+  W('Bagel with Cream Cheese', 'breakfast', 5, ['bagel', 'cream cheese', 'cucumber'], 340, 11, 'veg', 'easy-breakfast', { mainIngredient: 'bread', carbHeavy: true, courseType: 'Sandwich' }),
+  W('Smoothie Bowl', 'breakfast', 8, ['frozen berries', 'banana', 'greek yogurt', 'granola', 'chia seeds'], 310, 12, 'veg', 'health', { mainIngredient: 'fruit', courseType: 'Bowl' }),
+  W('Green Smoothie', 'breakfast', 5, ['spinach', 'banana', 'almond milk', 'peanut butter'], 260, 10, 'veg', 'health', { mainIngredient: 'spinach', courseType: 'Drink' }),
+  W('Buttermilk Pancakes', 'breakfast', 20, ['flour', 'buttermilk', 'eggs', 'butter', 'maple syrup'], 420, 11, 'egg', 'weekend', { mainIngredient: 'flour', carbHeavy: true, courseType: 'Bread' }),
+  W('Waffles', 'breakfast', 20, ['flour', 'milk', 'eggs', 'butter', 'berries'], 430, 10, 'egg', 'weekend', { mainIngredient: 'flour', carbHeavy: true, courseType: 'Bread' }),
+  W('French Toast', 'breakfast', 15, ['bread', 'eggs', 'milk', 'cinnamon', 'maple syrup'], 390, 14, 'egg', 'weekend', { mainIngredient: 'bread', carbHeavy: true, courseType: 'Bread' }),
+
+  // ---------- LUNCH ----------
+  W('Chicken Caesar Salad', 'lunch', 20, ['chicken breast', 'romaine lettuce', 'parmesan', 'croutons', 'caesar dressing'], 450, 35, 'nonveg', 'light-lunch', { mainIngredient: 'chicken', proteinHeavy: true, courseType: 'Salad' }),
+  W('Turkey Sandwich', 'lunch', 10, ['bread', 'sliced turkey', 'lettuce', 'tomato', 'mustard'], 400, 26, 'nonveg', 'light-lunch', { mainIngredient: 'turkey', proteinHeavy: true, courseType: 'Sandwich' }),
+  W('Grilled Cheese + Tomato Soup', 'lunch', 20, ['bread', 'cheddar cheese', 'butter', 'canned tomatoes', 'basil'], 520, 18, 'veg', 'light-lunch', { mainIngredient: 'cheese', carbHeavy: true, courseType: 'Sandwich' }),
+  W('Veggie Wrap', 'lunch', 15, ['tortilla', 'hummus', 'bell pepper', 'lettuce', 'cucumber'], 380, 12, 'veg', 'light-lunch', { mainIngredient: 'bread', courseType: 'Sandwich' }),
+  W('Chicken Quinoa Bowl', 'lunch', 25, ['chicken breast', 'quinoa', 'avocado', 'cherry tomatoes', 'lemon'], 520, 38, 'nonveg', 'health', { mainIngredient: 'chicken', proteinHeavy: true, courseType: 'Bowl' }),
+  W('Tuna Salad', 'lunch', 10, ['canned tuna', 'mayo', 'celery', 'lettuce', 'lemon'], 380, 30, 'nonveg', 'light-lunch', { mainIngredient: 'tuna', proteinHeavy: true, courseType: 'Salad' }),
+  W('Hummus Platter', 'lunch', 10, ['hummus', 'pita', 'cucumber', 'carrot', 'olives'], 420, 14, 'veg', 'light-lunch', { mainIngredient: 'chickpeas', courseType: 'Salad' }),
+  W('Pasta Salad', 'lunch', 20, ['pasta', 'cherry tomatoes', 'olives', 'feta', 'italian dressing'], 450, 13, 'veg', 'light-lunch', { mainIngredient: 'pasta', carbHeavy: true, courseType: 'Salad' }),
+  W('BLT', 'lunch', 15, ['bread', 'bacon', 'lettuce', 'tomato', 'mayo'], 480, 20, 'nonveg', 'light-lunch', { mainIngredient: 'bacon', courseType: 'Sandwich' }),
+  W('Grain Bowl', 'lunch', 25, ['brown rice', 'chickpeas', 'roasted vegetables', 'tahini', 'spinach'], 480, 16, 'veg', 'health', { mainIngredient: 'rice', courseType: 'Bowl' }),
+  W('Buddha Bowl', 'lunch', 25, ['quinoa', 'sweet potato', 'chickpeas', 'avocado', 'tahini'], 510, 17, 'veg', 'health', { mainIngredient: 'quinoa', proteinHeavy: true, courseType: 'Bowl' }),
+  W('Cheese Quesadilla', 'lunch', 15, ['tortilla', 'cheddar cheese', 'black beans', 'salsa', 'sour cream'], 520, 20, 'veg', 'comfort', { mainIngredient: 'cheese', carbHeavy: true, courseType: 'Sandwich' }),
+
+  // ---------- DINNER ----------
+  W('Pasta Primavera', 'dinner', 25, ['pasta', 'zucchini', 'bell pepper', 'parmesan', 'olive oil'], 520, 16, 'veg', 'western-dinner', { mainIngredient: 'pasta', carbHeavy: true, courseType: 'Pasta' }),
+  W('Baked Salmon + Veggies', 'dinner', 30, ['salmon', 'broccoli', 'lemon', 'garlic', 'olive oil'], 480, 36, 'nonveg', 'western-dinner', { mainIngredient: 'salmon', proteinHeavy: true, courseType: 'Grill' }),
+  W('BBQ Chicken + Rice', 'dinner', 35, ['chicken thighs', 'bbq sauce', 'rice', 'corn'], 620, 38, 'nonveg', 'western-dinner', { mainIngredient: 'chicken', proteinHeavy: true, courseType: 'Grill' }),
+  W('Taco Bowl', 'dinner', 25, ['rice', 'black beans', 'corn', 'salsa', 'cheddar cheese', 'lettuce'], 560, 20, 'veg', 'comfort', { mainIngredient: 'beans', proteinHeavy: true, courseType: 'Bowl' }),
+  W('Pizza Night', 'dinner', 30, ['pizza dough', 'pizza sauce', 'mozzarella', 'bell pepper', 'mushroom'], 650, 24, 'veg', 'comfort', { mainIngredient: 'cheese', carbHeavy: true, courseType: 'Bread' }),
+  W('Burger + Fries', 'dinner', 30, ['burger buns', 'ground beef', 'cheddar cheese', 'lettuce', 'frozen fries'], 780, 34, 'nonveg', 'comfort', { mainIngredient: 'beef', proteinHeavy: true, carbHeavy: true, courseType: 'Sandwich' }),
+  W('Stir-fried Noodles', 'dinner', 20, ['noodles', 'cabbage', 'carrot', 'soy sauce', 'tofu'], 500, 16, 'veg', 'western-dinner', { mainIngredient: 'noodles', carbHeavy: true, courseType: 'Pasta' }),
+  W('Butter Chicken Pasta', 'dinner', 35, ['pasta', 'chicken', 'butter chicken sauce', 'cream'], 690, 36, 'nonveg', 'western-dinner', { mainIngredient: 'chicken', proteinHeavy: true, carbHeavy: true, courseType: 'Pasta', cuisine: 'fusion' }),
+  W('Roast Chicken + Potatoes', 'dinner', 60, ['whole chicken', 'baby potatoes', 'rosemary', 'garlic', 'olive oil'], 640, 42, 'nonveg', 'western-dinner', { mainIngredient: 'chicken', proteinHeavy: true, courseType: 'Grill' }),
+  W('Vegetable Curry + Rice', 'dinner', 30, ['mixed vegetables', 'coconut milk', 'curry paste', 'rice'], 520, 12, 'veg', 'western-dinner', { mainIngredient: 'mixed', courseType: 'Curry', cuisine: 'fusion' }),
+  W('Pesto Pasta', 'dinner', 20, ['pasta', 'basil pesto', 'cherry tomatoes', 'parmesan'], 560, 17, 'veg', 'western-dinner', { mainIngredient: 'pasta', carbHeavy: true, courseType: 'Pasta' }),
+  W('Mushroom Risotto', 'dinner', 40, ['arborio rice', 'mushroom', 'parmesan', 'vegetable stock', 'butter'], 540, 14, 'veg', 'western-dinner', { mainIngredient: 'rice', carbHeavy: true, courseType: 'Rice' }),
+  W('Chicken Tacos', 'dinner', 25, ['tortilla', 'chicken', 'salsa', 'lettuce', 'sour cream'], 560, 32, 'nonveg', 'comfort', { mainIngredient: 'chicken', proteinHeavy: true, courseType: 'Sandwich' }),
+  W('Mac & Cheese', 'dinner', 25, ['macaroni', 'cheddar cheese', 'milk', 'butter'], 620, 22, 'veg', 'comfort', { mainIngredient: 'pasta', carbHeavy: true, courseType: 'Pasta' }),
+  W('Protein Power Bowl', 'dinner', 30, ['chicken breast', 'brown rice', 'broccoli', 'edamame', 'sesame'], 560, 44, 'nonveg', 'health', { mainIngredient: 'chicken', proteinHeavy: true, courseType: 'Bowl' }),
+  W('Tofu Veggie Bowl', 'dinner', 25, ['tofu', 'brown rice', 'broccoli', 'bell pepper', 'soy sauce'], 480, 24, 'veg', 'health', { mainIngredient: 'tofu', proteinHeavy: true, courseType: 'Bowl' }),
+
+  // ---------- SNACK ----------
+  W('Fruit + Nuts', 'snack', 3, ['apple', 'almonds', 'walnuts'], 220, 6, 'veg', 'health', { mainIngredient: 'fruit', courseType: 'Snack' }),
+  W('Peanut Butter Toast', 'snack', 5, ['bread', 'peanut butter', 'banana'], 290, 10, 'veg', 'easy-breakfast', { mainIngredient: 'bread', carbHeavy: true, courseType: 'Snack' }),
+  W('Greek Yogurt + Granola', 'snack', 3, ['greek yogurt', 'granola', 'honey'], 240, 15, 'veg', 'health', { mainIngredient: 'yogurt', proteinHeavy: true, courseType: 'Snack' }),
+  W('Hummus + Pita', 'snack', 5, ['hummus', 'pita'], 250, 8, 'veg', 'light-lunch', { mainIngredient: 'chickpeas', courseType: 'Snack' }),
 ];
+
+const dishes = raw.map((d) => ({ ...d, eatingStyle: styleFor(d) }));
 
 export default dishes;

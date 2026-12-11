@@ -1,14 +1,36 @@
 import React, { useEffect, useMemo, useState, useCallback } from 'react';
-import { DAYS, todayIndex, yesterdayIndex } from '../utils/planner';
+import { DAYS, SLOTS, todayIndex, yesterdayIndex, topRegulars } from '../utils/planner';
 import { suggestLeftoverDishes, hasKey, keyError } from '../utils/groq';
 import {
   dateKey,
+  compactDateKey,
   getDailyCheckin,
   saveDailyCheckin,
   upsertLeftoverEntry,
   getInstallDismissed,
   setInstallDismissed,
+  hasLoggedCook,
+  getCookSent,
+  getCookAck,
+  setCookAck,
+  getGcalEvents,
+  saveGcalEvents,
 } from '../utils/storage';
+import {
+  gcalConfigured, gcalConnected, connectGcal, disconnectGcal, fetchEatOutEvents, eventKey,
+} from '../utils/gcal';
+import { cookFeatureEnabled, cookReady, sendMenuToCook } from '../utils/cook';
+import { FoodImage, Pill, Wordmark } from './ui';
+import { MealCard } from './GeneratedPlan';
+import RecipeDetail from './RecipeDetail';
+import FeedbackSheet from './FeedbackSheet';
+
+// PLACEHOLDER — REPLACE WITH REAL BETA QUOTES
+const REVIEWS = [
+  { quote: 'Sunday planning used to take an hour. Now it takes one tap and my cook gets the menu on WhatsApp.', name: 'Priya', where: 'Pune' }, // PLACEHOLDER — REPLACE WITH REAL BETA QUOTES
+  { quote: 'Finally a planner that gets that we eat avocado toast on Tuesday and rajma chawal on Wednesday.', name: 'Arjun', where: 'New Jersey' }, // PLACEHOLDER — REPLACE WITH REAL BETA QUOTES
+  { quote: 'The grocery list alone is worth it. Everything opens pre-searched in Tesco.', name: 'Meera', where: 'London' }, // PLACEHOLDER — REPLACE WITH REAL BETA QUOTES
+];
 
 const slotByHour = () => {
   const h = new Date().getHours();
@@ -22,6 +44,8 @@ const parsePrep = (text) => {
   const m = String(text).match(/(\d+)/);
   return m ? Number(m[1]) : 15;
 };
+
+const fmtTime = (ts) => new Date(ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 
 const buildFridgeDish = (s, slot) => ({
   id: `fridge-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -44,37 +68,53 @@ const buildFridgeDish = (s, slot) => ({
 });
 
 export default function Home({
-  profile, fasting, onUpdateFasting, onGenerate, dishCount,
-  plan, onUpdatePlan,
+  profile, onUpdateProfile, onGenerate, onGenerateToday, dishCount,
+  plan, onUpdatePlan, todayPlan, mode, onModeChange, cookHistory, onLogCook,
+  pendingAction, onClearPendingAction,
 }) {
   const [leftovers, setLeftovers] = useState('');
   const [suggestions, setSuggestions] = useState([]);
   const [loadingSugg, setLoadingSugg] = useState(false);
   const [suggError, setSuggError] = useState('');
   const [toast, setToast] = useState('');
+  const [detail, setDetail] = useState(null);
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
+  const [reviewIdx, setReviewIdx] = useState(0);
 
   const [installEvent, setInstallEvent] = useState(null);
   const [installDismissed, setInstallDismissedState] = useState(getInstallDismissed());
 
+  const [gcal, setGcal] = useState(getGcalEvents);
+  const [gcalBusy, setGcalBusy] = useState(false);
+  const [gcalError, setGcalError] = useState('');
+
+  const [cookBusy, setCookBusy] = useState(false);
+  const [cookTick, setCookTick] = useState(0); // re-read sent/ack after actions
+
   const todayKey = dateKey();
   const yKey = dateKey(new Date(Date.now() - 86400000));
   const [checkin, setCheckin] = useState(() => getDailyCheckin(todayKey));
+  const [eodLogged, setEodLogged] = useState(() => hasLoggedCook());
 
   const groqError = !hasKey() ? keyError() : null;
-
-  const fastingCount = Object.values(fasting).filter(Boolean).length;
   const userName = (profile?.userName || '').trim();
-  const greeting = userName ? `Hi ${userName}` : 'Hi there';
+  const tIdx = todayIndex();
+  const todayDay = mode === 'today' ? todayPlan : plan?.[tIdx];
 
   const yIdx = useMemo(() => yesterdayIndex(), []);
   const yPlanned = useMemo(() => {
     const d = plan?.[yIdx];
     if (!d) return null;
-    // Default to dinner — most likely "what was cooked yesterday".
     return d.dinner || d.lunch || d.breakfast;
   }, [plan, yIdx]);
 
-  // PWA install prompt capture.
+  const regulars = useMemo(() => {
+    if (!cookHistory?.length) return [];
+    const oldest = cookHistory.reduce((min, h) => (h.date < min ? h.date : min), cookHistory[0].date);
+    if (Date.now() - new Date(oldest).getTime() < 7 * 86400000) return [];
+    return topRegulars(cookHistory, 5);
+  }, [cookHistory]);
+
   useEffect(() => {
     const handler = (e) => {
       e.preventDefault();
@@ -84,15 +124,108 @@ export default function Home({
     return () => window.removeEventListener('beforeinstallprompt', handler);
   }, []);
 
-  const toggle = (day) => {
-    onUpdateFasting({ ...fasting, [day]: !fasting[day] });
-  };
+  useEffect(() => {
+    const t = setInterval(() => setReviewIdx((i) => (i + 1) % REVIEWS.length), 6000);
+    return () => clearInterval(t);
+  }, []);
 
-  const showToast = (text, ms = 2200) => {
+  const showToast = (text, ms = 2400) => {
     setToast(text);
     setTimeout(() => setToast(''), ms);
   };
 
+  // ---- Calendar ----
+  const refreshCalendar = useCallback(async () => {
+    setGcalBusy(true);
+    setGcalError('');
+    try {
+      const events = await fetchEatOutEvents();
+      const next = { ...getGcalEvents(), events, fetchedAt: Date.now() };
+      saveGcalEvents(next);
+      setGcal(next);
+    } catch (e) {
+      setGcalError(e.message);
+    } finally {
+      setGcalBusy(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    // Refresh at most every 6 hours while connected.
+    if (gcalConnected() && Date.now() - (gcal.fetchedAt || 0) > 6 * 3600000) refreshCalendar();
+  }, [gcal.fetchedAt, refreshCalendar]);
+
+  const onConnectCalendar = async () => {
+    setGcalError('');
+    try {
+      await connectGcal();
+      onUpdateProfile({ ...profile, googleCalendar: true });
+      await refreshCalendar();
+    } catch (e) {
+      setGcalError(e.message);
+    }
+  };
+
+  const onDisconnectCalendar = () => {
+    disconnectGcal();
+    const cleared = { fetchedAt: 0, events: [], overrides: {} };
+    saveGcalEvents(cleared);
+    setGcal(cleared);
+    onUpdateProfile({ ...profile, googleCalendar: false });
+  };
+
+  const toggleEventOverride = (ev) => {
+    const k = eventKey(ev);
+    const overrides = { ...(gcal.overrides || {}) };
+    overrides[k] = overrides[k] === false;
+    const next = { ...gcal, overrides };
+    saveGcalEvents(next);
+    setGcal(next);
+  };
+
+  // ---- Cook ----
+  const ck = compactDateKey();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const cookSentAt = useMemo(() => getCookSent(ck), [ck, cookTick]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const cookAckAt = useMemo(() => getCookAck(ck), [ck, cookTick]);
+
+  const onSendToCook = async () => {
+    if (!todayDay) {
+      showToast('Generate a plan first.');
+      return;
+    }
+    setCookBusy(true);
+    try {
+      await sendMenuToCook(profile, todayDay);
+      setCookTick((t) => t + 1);
+    } finally {
+      setCookBusy(false);
+      onClearPendingAction && onClearPendingAction();
+    }
+  };
+
+  const onMarkAck = () => {
+    setCookAck(ck);
+    setCookTick((t) => t + 1);
+  };
+
+  // ---- End-of-day cook log ----
+  const logToday = (status) => {
+    onLogCook(status);
+    setEodLogged(true);
+    onClearPendingAction && onClearPendingAction();
+    showToast(status === 'cooked' ? 'Logged — nice work 👩‍🍳' : 'Logged. Thanks!');
+  };
+
+  useEffect(() => {
+    if (pendingAction?.type === 'cooklog' && ['cooked', 'different', 'ordered'].includes(pendingAction.value) && !hasLoggedCook()) {
+      logToday(pendingAction.value);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingAction]);
+
+  // ---- Fridge ----
   const generateSuggestions = useCallback(async (textOverride) => {
     const text = (textOverride ?? leftovers).trim();
     if (!text) {
@@ -102,8 +235,7 @@ export default function Home({
     setSuggError('');
     setLoadingSugg(true);
     try {
-      const out = await suggestLeftoverDishes(text, profile);
-      setSuggestions(out);
+      setSuggestions(await suggestLeftoverDishes(text, profile));
     } catch (e) {
       setSuggError(e.message || 'Could not get suggestions.');
       setSuggestions([]);
@@ -118,26 +250,21 @@ export default function Home({
       return;
     }
     const slot = slotByHour();
-    const idx = todayIndex();
     const next = plan.map((d) => ({ ...d }));
-    next[idx][slot] = buildFridgeDish(s, slot);
+    next[tIdx][slot] = buildFridgeDish(s, slot);
     onUpdatePlan(next);
     showToast(`Added "${s.name}" to today's ${slot}`);
   };
 
   const onCheckinFinished = () => {
     saveDailyCheckin({ status: 'finished', at: Date.now() }, todayKey);
-    if (yPlanned) {
-      upsertLeftoverEntry({ date: yKey, slot: 'dinner', dishName: yPlanned.name, status: 'finished' });
-    }
+    if (yPlanned) upsertLeftoverEntry({ date: yKey, slot: 'dinner', dishName: yPlanned.name, status: 'finished' });
     setCheckin({ status: 'finished' });
   };
 
   const onCheckinLeftover = async () => {
     saveDailyCheckin({ status: 'leftover', at: Date.now() }, todayKey);
-    if (yPlanned) {
-      upsertLeftoverEntry({ date: yKey, slot: 'dinner', dishName: yPlanned.name, status: 'leftover' });
-    }
+    if (yPlanned) upsertLeftoverEntry({ date: yKey, slot: 'dinner', dishName: yPlanned.name, status: 'leftover' });
     setCheckin({ status: 'leftover' });
     const prefill = yPlanned ? `leftover ${yPlanned.name.toLowerCase()}` : '';
     setLeftovers(prefill);
@@ -152,9 +279,7 @@ export default function Home({
   const onInstall = async () => {
     if (!installEvent) return;
     installEvent.prompt();
-    try {
-      await installEvent.userChoice;
-    } catch {}
+    try { await installEvent.userChoice; } catch {}
     setInstallEvent(null);
   };
 
@@ -163,17 +288,38 @@ export default function Home({
     setInstallDismissedState(true);
   };
 
-  const showCheckinBanner = !checkin && !!plan;
+  const toggleNight = (d) => onUpdateProfile({
+    ...profile,
+    eatOutNights: { ...(profile.eatOutNights || {}), [d]: !profile.eatOutNights?.[d] },
+  });
+
+  const toggleFasting = (d) => onUpdateProfile({
+    ...profile,
+    fastingDays: { ...(profile.fastingDays || {}), [d]: !profile.fastingDays?.[d] },
+  });
+
+  const batch = profile.batchPrep || { enabled: false, count: 3 };
+  const setBatch = (patch) => onUpdateProfile({ ...profile, batchPrep: { ...batch, ...patch } });
+  const solo = Number(profile.familySize) === 1;
+
+  const showCheckinBanner = !checkin && !!plan && mode === 'week';
   const showInstallBanner = !!installEvent && !installDismissed;
+  const showEod = !!todayDay && !eodLogged && (new Date().getHours() >= 21 || pendingAction?.value === 'prompt');
+  const showCookPrompt = pendingAction?.type === 'cook' && cookReady(profile) && !cookSentAt;
+  const review = REVIEWS[reviewIdx];
+  const dayName = DAYS[tIdx];
 
   return (
     <div className="screen">
-      <h1 className="screen-title">{greeting}</h1>
-      <p className="screen-sub">Let's plan your week.</p>
+      <div className="home-top">
+        <Wordmark size={24} />
+      </div>
+      <h1 className="display">{userName ? `Hi ${userName}` : 'Hi there'}</h1>
+      <p className="subtitle">Plan your week. Eat well.</p>
 
       {showInstallBanner && (
         <div className="install-banner">
-          <span className="install-banner-text">📱 Install WeeklyThali to your home screen</span>
+          <span className="install-banner-text">📱 Add Sopa to your home screen for reminders</span>
           <div className="install-banner-actions">
             <button className="btn btn-secondary btn-sm" onClick={onInstall}>Install</button>
             <button className="btn btn-ghost btn-sm" onClick={onDismissInstall}>Later</button>
@@ -181,89 +327,227 @@ export default function Home({
         </div>
       )}
 
-      {showCheckinBanner && (
-        <div className="fridge-banner">
-          <div className="fridge-banner-title">
-            What did you cook yesterday{yPlanned ? ` — ${yPlanned.name}` : ''}? Did you finish it?
-          </div>
-          <div className="fridge-banner-row">
-            <button className="fridge-banner-btn" onClick={onCheckinFinished}>Finished it</button>
-            <button className="fridge-banner-btn" onClick={onCheckinLeftover}>Have leftovers</button>
-            <button className="fridge-banner-dismiss" onClick={dismissCheckin}>Skip</button>
+      {showCookPrompt && (
+        <div className="banner banner-accent">
+          <div className="banner-title">Send today's menu to {profile.cook?.name || 'your cook'}?</div>
+          <button className="btn btn-primary btn-sm" onClick={onSendToCook} disabled={cookBusy}>
+            {cookBusy ? 'Translating…' : 'Send to cook'}
+          </button>
+        </div>
+      )}
+
+      {showEod && (
+        <div className="banner">
+          <div className="banner-title">Did you cook today's plan?</div>
+          <div className="banner-row">
+            <button className="pill" onClick={() => logToday('cooked')}>Yes</button>
+            <button className="pill" onClick={() => logToday('different')}>Different</button>
+            <button className="pill" onClick={() => logToday('ordered')}>Ordered out</button>
           </div>
         </div>
       )}
 
-      <div className="card">
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
-          <span style={{ fontWeight: 500, color: 'var(--forest)', fontSize: 14 }}>This week</span>
-          <span className="chip">
-            {fastingCount} fasting · {7 - fastingCount} regular
-          </span>
+      {showCheckinBanner && (
+        <div className="banner">
+          <div className="banner-title">
+            Yesterday{yPlanned ? ` — ${yPlanned.name}` : ''}. Did you finish it?
+          </div>
+          <div className="banner-row">
+            <button className="pill" onClick={onCheckinFinished}>Finished it</button>
+            <button className="pill" onClick={onCheckinLeftover}>Have leftovers</button>
+            <button className="banner-dismiss" onClick={dismissCheckin}>Skip</button>
+          </div>
         </div>
+      )}
 
-        <div className="day-grid">
-          {DAYS.map((day) => (
-            <div
-              key={day}
-              className={`day-row ${fasting[day] ? 'fasting' : ''}`}
-              onClick={() => toggle(day)}
-              role="button"
-            >
-              <div>
-                <div className="day-name">{day}</div>
-                <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2, fontWeight: 400 }}>
-                  {fasting[day] ? 'Vrat / fasting' : 'Regular meals'}
-                </div>
-              </div>
-              <div className={`toggle ${fasting[day] ? 'on' : ''}`} />
+      {cookFeatureEnabled(profile) && cookReady(profile) && (
+        <div className="cook-status">
+          <div>
+            <div className="cook-status-title">{profile.cook?.name || 'Your cook'}</div>
+            <div className="cook-status-sub">
+              {cookSentAt ? (
+                <>
+                  {dayName} menu sent {fmtTime(cookSentAt)} ✓
+                  {cookAckAt ? <> · Cook acknowledged {fmtTime(cookAckAt)}</> : <> · waiting for confirmation</>}
+                </>
+              ) : `Not sent yet today · usually ${profile.cook?.sendTime || '08:00'}`}
             </div>
-          ))}
+          </div>
+          <div className="cook-status-actions">
+            <button className="btn btn-secondary btn-sm" onClick={onSendToCook} disabled={cookBusy || !todayDay}>
+              {cookBusy ? '…' : cookSentAt ? 'Resend' : 'Send'}
+            </button>
+            {cookSentAt && !cookAckAt && (
+              <button className="btn btn-ghost btn-sm" onClick={onMarkAck}>Mark confirmed</button>
+            )}
+          </div>
         </div>
+      )}
+
+      <div className="segmented" role="tablist">
+        <button role="tab" aria-selected={mode === 'week'} className={mode === 'week' ? 'active' : ''} onClick={() => onModeChange('week')}>Plan this week</button>
+        <button role="tab" aria-selected={mode === 'today'} className={mode === 'today' ? 'active' : ''} onClick={() => onModeChange('today')}>Just today</button>
       </div>
 
-      <button
-        className="btn btn-primary btn-block"
-        onClick={onGenerate}
-        disabled={dishCount === 0}
-        style={{ marginTop: 14 }}
-      >
-        Generate weekly plan
-      </button>
+      {mode === 'today' ? (
+        <>
+          {todayPlan ? (
+            <div className="today-cards">
+              {SLOTS.map((slot) => (
+                <MealCard
+                  key={slot}
+                  dish={todayPlan[slot]}
+                  dayLabel="Today"
+                  slot={slot}
+                  eatOut={!!todayPlan.eatOut?.[slot]}
+                  onOpen={() => setDetail(todayPlan[slot])}
+                />
+              ))}
+              <p className="fineprint">Portions for 1 person.</p>
+            </div>
+          ) : (
+            <div className="empty-hero empty-hero-sm">
+              <FoodImage name="breakfast table" w={800} h={400} rounded={20} style={{ width: '100%', height: 150 }} />
+              <p className="subtitle">Three meals for today, one tap.</p>
+            </div>
+          )}
+          <button className="btn-cta" onClick={onGenerateToday} disabled={dishCount === 0}>
+            {todayPlan ? 'New ideas for today' : 'Plan today'}
+          </button>
+        </>
+      ) : (
+        <>
+          <div className="card">
+            <div className="card-head">
+              <span className="card-title">Eating out this week</span>
+              <span className="chip">{Object.values(profile.eatOutNights || {}).filter(Boolean).length} nights</span>
+            </div>
+            <div className="pill-wrap pill-wrap-tight">
+              {DAYS.map((d) => (
+                <Pill key={d} active={!!profile.eatOutNights?.[d]} onClick={() => toggleNight(d)}>{d}</Pill>
+              ))}
+            </div>
 
-      {dishCount === 0 && (
-        <p style={{ textAlign: 'center', color: 'var(--muted)', marginTop: 12, fontSize: 13 }}>
-          No dishes enabled. Visit Profile → My Dish Pool.
-        </p>
+            {profile.observesFasting && (
+              <>
+                <div className="card-head" style={{ marginTop: 16 }}>
+                  <span className="card-title">Fasting days</span>
+                </div>
+                <div className="pill-wrap pill-wrap-tight">
+                  {DAYS.map((d) => (
+                    <Pill key={d} active={!!profile.fastingDays?.[d]} onClick={() => toggleFasting(d)}>{d}</Pill>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+
+          {(gcalConfigured() || profile.googleCalendar) && (
+            <div className="card">
+              <div className="card-head">
+                <span className="card-title">📅 From your calendar</span>
+                {gcalConnected() && (
+                  <button className="link-btn" onClick={refreshCalendar} disabled={gcalBusy}>{gcalBusy ? 'Syncing…' : 'Refresh'}</button>
+                )}
+              </div>
+              {!gcalConnected() ? (
+                <>
+                  <p className="card-sub">Connect Google Calendar and we'll skip meals when you have dinners, trips or vacations.</p>
+                  <button className="btn btn-secondary btn-block" onClick={onConnectCalendar}>Connect Google Calendar</button>
+                </>
+              ) : gcal.events.length === 0 ? (
+                <p className="card-sub">Nothing in the next 7 days that looks like eating out.</p>
+              ) : (
+                <>
+                  {gcal.events.map((ev) => {
+                    const on = gcal.overrides?.[eventKey(ev)] !== false;
+                    return (
+                      <div key={eventKey(ev)} className="cal-row">
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div className="cal-title">{ev.title}</div>
+                          <div className="card-sub">{ev.day} · {ev.slot === 'all' ? 'whole day' : ev.slot} · “{ev.keyword}”</div>
+                        </div>
+                        <div className={`toggle ${on ? 'on' : ''}`} onClick={() => toggleEventOverride(ev)} role="switch" aria-checked={on} aria-label={`Skip cooking for ${ev.title}`} />
+                      </div>
+                    );
+                  })}
+                  <button className="link-btn" onClick={onDisconnectCalendar} style={{ marginTop: 8 }}>Disconnect</button>
+                </>
+              )}
+              {gcalError && <p className="error-text">{gcalError}</p>}
+            </div>
+          )}
+
+          {solo && (
+            <div className="card">
+              <div className="toggle-row">
+                <div>
+                  <div className="toggle-row-label">Sunday batch prep</div>
+                  <div className="toggle-row-sub">Cook {batch.count} weekday dinners in ~2 hrs on Sunday.</div>
+                </div>
+                <div className={`toggle ${batch.enabled ? 'on' : ''}`} onClick={() => setBatch({ enabled: !batch.enabled })} role="switch" aria-checked={!!batch.enabled} />
+              </div>
+              {batch.enabled && (
+                <>
+                  <div className="slider-readout">{batch.count} dinners</div>
+                  <input
+                    className="slider"
+                    type="range"
+                    min={2}
+                    max={5}
+                    value={batch.count}
+                    onChange={(e) => setBatch({ count: Number(e.target.value) })}
+                    aria-label="Dinners to batch"
+                  />
+                </>
+              )}
+            </div>
+          )}
+
+          <button className="btn-cta" onClick={onGenerate} disabled={dishCount === 0}>
+            {plan ? 'Generate a new week' : 'Generate weekly plan'}
+          </button>
+          {dishCount === 0 && (
+            <p className="fineprint center">No dishes enabled. Visit the Dishes tab.</p>
+          )}
+        </>
       )}
 
-      {/* Clean My Fridge */}
-      <div className="section-label">Clean My Fridge</div>
-      <div className="fridge-card">
-        <p style={{ fontSize: 13, color: 'var(--muted)', margin: '0 0 10px', lineHeight: 1.5 }}>
-          List anything in your fridge — we'll suggest 3 dishes that use them up.
-        </p>
+      {regulars.length > 0 && (
+        <>
+          <h2 className="section-title">Your regulars</h2>
+          <div className="regulars-row">
+            {regulars.map((r) => (
+              <div key={r.name} className="regular-chip">
+                <FoodImage name={r.name} w={120} h={120} rounded={12} style={{ width: 56, height: 56 }} />
+                <div className="regular-name">{r.name}</div>
+                <div className="fineprint">cooked {r.count}×</div>
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+
+      <h2 className="section-title">Clean my fridge</h2>
+      <div className="card">
+        <p className="card-sub">List what's in your fridge — we'll suggest 3 dishes that use it up.</p>
         <textarea
           className="textarea"
           rows={3}
           value={leftovers}
           onChange={(e) => setLeftovers(e.target.value)}
-          placeholder="leftover rajma, half tomato, paneer cube, 2 boiled eggs"
+          placeholder="leftover rajma, half an avocado, paneer, 2 boiled eggs"
         />
-        {groqError && (
-          <p className="fridge-error">
-            {groqError} (showing fallback ideas for now)
-          </p>
-        )}
+        {groqError && <p className="error-text">{groqError} (showing fallback ideas for now)</p>}
         <button
           className="btn btn-primary btn-block"
           onClick={() => generateSuggestions()}
           disabled={loadingSugg}
           style={{ marginTop: 12 }}
         >
-          {loadingSugg ? 'Cooking up ideas…' : 'Generate ideas'}
+          {loadingSugg ? 'Cooking up ideas…' : 'Get ideas'}
         </button>
-        {suggError && <p className="fridge-error">{suggError}</p>}
+        {suggError && <p className="error-text">{suggError}</p>}
 
         {suggestions.length > 0 && (
           <div style={{ marginTop: 14 }}>
@@ -273,9 +557,7 @@ export default function Home({
                 <div className="fridge-suggestion-desc">{s.desc}</div>
                 <div className="fridge-suggestion-meta">
                   <span>{s.time}</span>
-                  <button className="btn btn-secondary btn-sm" onClick={() => addToToday(s)}>
-                    Add to today's meal
-                  </button>
+                  <button className="btn btn-secondary btn-sm" onClick={() => addToToday(s)}>Add to today</button>
                 </div>
               </div>
             ))}
@@ -283,6 +565,30 @@ export default function Home({
         )}
       </div>
 
+      <h2 className="section-title">What people say</h2>
+      <div className="review-card" aria-live="polite">
+        <p className="review-quote">“{review.quote}”</p>
+        <div className="review-by">{review.name} · {review.where}</div>
+        <div className="review-dots">
+          {REVIEWS.map((_, i) => (
+            <button key={i} className={`dot ${i === reviewIdx ? 'on' : ''}`} onClick={() => setReviewIdx(i)} aria-label={`Review ${i + 1}`} />
+          ))}
+        </div>
+      </div>
+      <button className="btn btn-ghost btn-block" onClick={() => setFeedbackOpen(true)} style={{ marginTop: 10 }}>
+        Share your experience
+      </button>
+
+      {detail && (
+        <RecipeDetail dish={detail} serves={1} onClose={() => setDetail(null)} />
+      )}
+      {feedbackOpen && (
+        <FeedbackSheet
+          profile={profile}
+          prefill={`Hi! I've been using Sopa${userName ? ` (${userName})` : ''} and wanted to share: `}
+          onClose={() => setFeedbackOpen(false)}
+        />
+      )}
       {toast && <div className="toast">{toast}</div>}
     </div>
   );

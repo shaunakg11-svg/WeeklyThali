@@ -4,18 +4,22 @@ import {
   swapDish,
   buildPrepTimeline,
   buildGroceryList,
-  groceryAppHome,
-  dayTotals,
   weeklyAverage,
 } from '../utils/planner';
-import { GROCERY_APPS } from '../utils/profile';
-import { getGroceryDone, saveGroceryDone } from '../utils/storage';
+import { appsForLocation, resolveGroceryApp } from '../data/groceryApps';
+import {
+  getGroceryDone, saveGroceryDone, getBrandDefaults, saveBrandDefault, getCookHistory,
+} from '../utils/storage';
+import { FoodImage } from './ui';
+import RecipeDetail from './RecipeDetail';
 
 const SUBTABS = [
   { id: 'plan', label: 'Plan' },
   { id: 'prep', label: 'Prep' },
   { id: 'grocery', label: 'Grocery' },
 ];
+
+const MAX_TABS = 10;
 
 const BRANDS_BY_CATEGORY = {
   curd: ['Amul', 'Mother Dairy', 'Spurthi', 'Nestle', 'Local'],
@@ -91,36 +95,111 @@ const defaultBrandFor = (name) => {
   return opts.length ? opts[0] : '';
 };
 
+const dietTags = (dish) => {
+  const tags = [];
+  if (dish.proteinHeavy || dish.protein >= 15) tags.push('High-protein');
+  if (dish.diet === 'veg') tags.push('Veg');
+  if (dish.kcal < 350) tags.push('Light');
+  if (dish.fasting) tags.push('Vrat');
+  return tags.slice(0, 3);
+};
+
+export const MealCard = ({ dish, dayLabel, slot, eatOut, batch, onOpen, onSwap }) => {
+  if (eatOut) {
+    return (
+      <div className="meal-card meal-card-out">
+        <div className="meal-thumb meal-thumb-out" aria-hidden>🍽️</div>
+        <div className="meal-card-info">
+          <div className="meal-card-meta"><span className="day-badge">{dayLabel}</span><span className="meal-slot">{slot}</span></div>
+          <div className="meal-card-name">Eating out</div>
+          <div className="meal-card-sub">Enjoy — nothing to cook.</div>
+        </div>
+      </div>
+    );
+  }
+  if (!dish) {
+    return (
+      <div className="meal-card meal-card-out">
+        <div className="meal-thumb meal-thumb-out" aria-hidden>·</div>
+        <div className="meal-card-info">
+          <div className="meal-card-meta"><span className="day-badge">{dayLabel}</span><span className="meal-slot">{slot}</span></div>
+          <div className="meal-card-name muted">No dish available</div>
+          <div className="meal-card-sub">Turn on more dishes in the library.</div>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="meal-card" onClick={onOpen} role="button" tabIndex={0} onKeyDown={(e) => { if (e.key === 'Enter') onOpen(); }}>
+      <FoodImage name={dish.name} w={160} h={160} rounded={14} style={{ width: 64, height: 64 }} />
+      <div className="meal-card-info">
+        <div className="meal-card-meta">
+          <span className="day-badge">{dayLabel}</span>
+          <span className="meal-slot">{slot}</span>
+          <span className="meal-time">⏱ {batch ? 5 : dish.prep} min</span>
+        </div>
+        <div className="meal-card-name">{dish.name}</div>
+        {batch ? (
+          <div className="batch-note">From Sunday batch — reheat 5 min</div>
+        ) : (
+          <div className="meal-tags">
+            {dietTags(dish).map((t) => <span key={t} className="meal-tag">{t}</span>)}
+          </div>
+        )}
+      </div>
+      {onSwap && (
+        <button
+          className="swap-btn"
+          onClick={(e) => { e.stopPropagation(); onSwap(); }}
+          aria-label={`Swap ${dish.name}`}
+        >
+          Swap
+        </button>
+      )}
+    </div>
+  );
+};
+
 export default function GeneratedPlan({
-  profile, plan, insight, loadingInsight, onUpdatePlan, onGoHome,
+  profile, plan, insight, loadingInsight, onUpdatePlan, onGoHome, onRegenerate, batchPlan,
 }) {
   const [sub, setSub] = useState('plan');
   const [done, setDone] = useState(getGroceryDone());
   const [cartOpen, setCartOpen] = useState(false);
-  const [brandOverrides, setBrandOverrides] = useState({});
+  const [brandOverrides, setBrandOverrides] = useState(getBrandDefaults);
+  const [appId, setAppId] = useState(profile.groceryApp);
   const [toast, setToast] = useState('');
+  const [detail, setDetail] = useState(null); // { dayIdx, slot }
 
   const grocery = useMemo(() => (plan ? buildGroceryList(plan) : []), [plan]);
   const timeline = useMemo(() => (plan ? buildPrepTimeline(plan) : []), [plan]);
   const weekly = useMemo(() => (plan ? weeklyAverage(plan) : null), [plan]);
 
+  const showToast = (t, ms = 2600) => {
+    setToast(t);
+    setTimeout(() => setToast(''), ms);
+  };
+
   if (!plan) {
     return (
       <div className="screen">
-        <h1 className="screen-title">Your Plan</h1>
-        <div className="empty">
-          <div className="empty-emoji">◯</div>
-          <div style={{ marginBottom: 16 }}>No plan yet — generate one from Home.</div>
-          <button className="btn btn-primary" onClick={onGoHome}>Go to Home</button>
+        <div className="empty-hero">
+          <FoodImage name="healthy meal table" w={800} h={500} rounded={20} style={{ width: '100%', height: 200 }} />
+          <h1 className="display">No plan yet</h1>
+          <p className="subtitle">Generate one from Home — it takes a few seconds.</p>
+          <button className="btn-cta" onClick={onGoHome}>Go to Home</button>
         </div>
       </div>
     );
   }
 
+  const isIndia = profile.location === 'india';
+  const app = resolveGroceryApp(profile.location, appId);
+  const apps = appsForLocation(profile.location);
+
   const handleSwap = (dayIdx, slot) => {
     const next = plan.map((d) => ({ ...d }));
-    const replacement = swapDish(profile, plan, dayIdx, slot);
-    next[dayIdx][slot] = replacement;
+    next[dayIdx][slot] = swapDish(profile, plan, dayIdx, slot, { history: getCookHistory() });
     onUpdatePlan(next);
   };
 
@@ -130,62 +209,45 @@ export default function GeneratedPlan({
     saveGroceryDone(next);
   };
 
-  const groceryAppLabel =
-    GROCERY_APPS.find((g) => g.id === profile.groceryApp)?.label || 'Blinkit';
-
   const checkedItems = grocery.filter((g) => done[g.name]);
-
-  const openCart = () => {
-    if (!checkedItems.length) {
-      setToast('Tick at least one item first.');
-      setTimeout(() => setToast(''), 2200);
-      return;
-    }
-    // Initialize brand overrides for any new items.
-    setBrandOverrides((current) => {
-      const next = { ...current };
-      checkedItems.forEach((item) => {
-        if (!next[item.name]) next[item.name] = defaultBrandFor(item.name);
-      });
-      return next;
-    });
-    setCartOpen(true);
-  };
+  const cartItems = checkedItems.length ? checkedItems : grocery;
 
   const setBrand = (name, brand) => {
     setBrandOverrides((b) => ({ ...b, [name]: brand }));
+    saveBrandDefault(name, brand);
   };
 
-  const buildCartSummary = () =>
-    checkedItems
-      .map((item) => {
-        const brand = brandOverrides[item.name] || defaultBrandFor(item.name) || '';
-        const pack = inferPack(item.name);
-        const brandPart = brand ? ` (${brand})` : '';
-        return `• ${item.name} — ${pack}${brandPart}`;
-      })
-      .join('\n');
-
-  const openInApp = async () => {
-    const summary = `Weekly grocery list for ${groceryAppLabel}:\n\n${buildCartSummary()}`;
-    try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(summary);
-        setToast('Items copied! Paste in ' + groceryAppLabel + ' search or check each one');
-      } else {
-        setToast('Copy not supported — list is shown above.');
-      }
-    } catch {
-      setToast('Could not copy automatically. Long-press the list to copy.');
-    }
-    window.open(groceryAppHome(profile.groceryApp), '_blank', 'noopener');
-    setTimeout(() => setToast(''), 3500);
+  const searchTerm = (item) => {
+    const brand = isIndia ? (brandOverrides[item.name] || defaultBrandFor(item.name)) : '';
+    return brand && brand !== 'Local' ? `${brand} ${item.name}` : item.name;
   };
+
+  // Browsers usually allow the first window.open per click and may block the rest —
+  // that's why we cap at 10 and tell the user to allow pop-ups.
+  const openAll = () => {
+    const batch = cartItems.slice(0, MAX_TABS);
+    let blocked = 0;
+    batch.forEach((item) => {
+      const w = window.open(app.search(searchTerm(item)), '_blank', 'noopener');
+      if (!w) blocked += 1;
+    });
+    if (blocked) showToast(`Your browser blocked ${blocked} tab${blocked > 1 ? 's' : ''} — allow pop-ups for Sopa and try again.`, 4200);
+    else if (cartItems.length > MAX_TABS) showToast(`Opened the first ${MAX_TABS}. Tick fewer items to open the rest.`, 3600);
+  };
+
+  const sendToWhatsApp = () => {
+    const lines = cartItems.map((item) => `• ${item.name} — ${inferPack(item.name)}\n  ${app.search(searchTerm(item))}`);
+    const text = `🛒 Sopa grocery list (${app.label})\n\n${lines.join('\n')}`;
+    window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank', 'noopener');
+  };
+
+  const detailDay = detail ? plan[detail.dayIdx] : null;
+  const detailDish = detailDay ? detailDay[detail.slot] : null;
 
   return (
-    <div className="screen">
-      <h1 className="screen-title">Your Plan</h1>
-      <p className="screen-sub">7 days of meals, prep tips, and a one-tap grocery list.</p>
+    <div className="screen screen-with-cta">
+      <h1 className="display">Your week is sorted</h1>
+      <p className="subtitle">Bon appétit! 🎉</p>
 
       {weekly && (
         <div className="summary-card">
@@ -200,8 +262,8 @@ export default function GeneratedPlan({
           </div>
           <div className="summary-divider" />
           <div className="summary-stat">
-            <span className="summary-value">{plan.length}</span>
-            <span className="summary-label">Days planned</span>
+            <span className="summary-value">{grocery.length}</span>
+            <span className="summary-label">Groceries</span>
           </div>
         </div>
       )}
@@ -217,11 +279,13 @@ export default function GeneratedPlan({
         </div>
       )}
 
-      <div className="tabs">
+      <div className="tab-pills" role="tablist">
         {SUBTABS.map((t) => (
           <button
             key={t.id}
-            className={`tab ${sub === t.id ? 'active' : ''}`}
+            role="tab"
+            aria-selected={sub === t.id}
+            className={`tab-pill ${sub === t.id ? 'active' : ''}`}
             onClick={() => setSub(t.id)}
           >
             {t.label}
@@ -229,49 +293,36 @@ export default function GeneratedPlan({
         ))}
       </div>
 
-      {sub === 'plan' && (
-        <>
-          {plan.map((day, idx) => {
-            const totals = dayTotals(day);
-            return (
-              <div key={DAYS[idx]} className="day-block">
-                <div className="day-header">
-                  <h3>{DAYS[idx]}</h3>
-                  {day.fasting && <span className="tag-fasting">Vrat</span>}
-                  {day.vegOnly && !day.fasting && <span className="tag-fasting">Veg only</span>}
-                </div>
-                {SLOTS.map((slot) => {
-                  const dish = day[slot];
-                  return (
-                    <div key={slot} className="meal">
-                      <div className="meal-info">
-                        <div className="meal-slot">{slot}</div>
-                        <div className="meal-name">{dish?.name || '— no dish available —'}</div>
-                        {dish && (
-                          <div className="meal-macros">
-                            {dish.kcal} kcal · {dish.protein}g protein
-                          </div>
-                        )}
-                      </div>
-                      {dish && (
-                        <button className="swap-btn" onClick={() => handleSwap(idx, slot)}>
-                          Swap
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
-                <div className="day-totals">
-                  Total · {totals.kcal} kcal · {totals.protein}g protein
-                </div>
-              </div>
-            );
-          })}
-        </>
-      )}
+      {sub === 'plan' && plan.map((day, idx) => (
+        <div key={DAYS[idx]} className="day-block">
+          <div className="day-header">
+            <h3 className="day-title">{DAYS[idx]}</h3>
+            {day.fasting && <span className="badge badge-accent">Vrat</span>}
+            {day.vegOnly && !day.fasting && <span className="badge badge-soft">Veg only</span>}
+          </div>
+          {SLOTS.map((slot) => (
+            <MealCard
+              key={slot}
+              dish={day[slot]}
+              dayLabel={DAYS[idx]}
+              slot={slot}
+              eatOut={!!day.eatOut?.[slot]}
+              batch={slot === 'dinner' && day.batch}
+              onOpen={() => setDetail({ dayIdx: idx, slot })}
+              onSwap={() => handleSwap(idx, slot)}
+            />
+          ))}
+        </div>
+      ))}
 
       {sub === 'prep' && (
         <>
+          {batchPlan?.text && (
+            <div className="timeline-block timeline-block-accent">
+              <div className="timeline-when">Sunday batch plan</div>
+              <pre className="batch-plan-text">{batchPlan.text}</pre>
+            </div>
+          )}
           {timeline.map((b, i) => (
             <div key={i} className="timeline-block">
               <div className="timeline-when">{b.when}</div>
@@ -286,7 +337,7 @@ export default function GeneratedPlan({
 
       {sub === 'grocery' && (
         <>
-          <div className="card">
+          <div className="card card-flush">
             {grocery.length === 0 ? (
               <div className="empty">No groceries — add some dishes first.</div>
             ) : (
@@ -294,16 +345,11 @@ export default function GeneratedPlan({
                 const isDone = !!done[g.name];
                 return (
                   <div key={g.name} className="grocery-item" onClick={() => toggleDone(g.name)}>
-                    <span className={`checkbox ${isDone ? 'checked' : ''}`}>
-                      {isDone ? '✓' : ''}
-                    </span>
+                    <span className={`checkbox ${isDone ? 'checked' : ''}`}>{isDone ? '✓' : ''}</span>
+                    <FoodImage name={g.name} w={64} h={64} rounded={8} style={{ width: 32, height: 32 }} />
                     <span className={`grocery-name ${isDone ? 'done' : ''}`} style={{ flex: 1 }}>
                       {g.name}
-                      {g.count > 1 && (
-                        <span style={{ color: 'var(--muted)', fontWeight: 400, marginLeft: 6 }}>
-                          ×{g.count}
-                        </span>
-                      )}
+                      {g.count > 1 && <span className="grocery-count">×{g.count}</span>}
                     </span>
                   </div>
                 );
@@ -312,72 +358,82 @@ export default function GeneratedPlan({
           </div>
 
           {grocery.length > 0 && (
-            <>
-              <button className="btn btn-primary btn-block" onClick={openCart} style={{ marginTop: 8 }}>
-                Add to {groceryAppLabel} cart
-              </button>
-              <p className="grocery-note">
-                Note: We can't auto-fill carts yet. Items copied to clipboard for quick search.
-              </p>
-            </>
+            <button className="btn btn-secondary btn-block" onClick={() => setCartOpen(true)} style={{ marginTop: 8 }}>
+              🛒 Shop {checkedItems.length ? `${checkedItems.length} ticked items` : 'this list'} on {app.label}
+            </button>
           )}
         </>
       )}
 
+      <div className="sticky-cta sticky-cta-nav">
+        <button className="btn-cta" onClick={onRegenerate}>Regenerate plan</button>
+      </div>
+
       {cartOpen && (
         <div className="sheet-backdrop" onClick={() => setCartOpen(false)}>
           <div className="sheet" onClick={(e) => e.stopPropagation()}>
-            <h2>Building your cart…</h2>
-            <p style={{ fontSize: 13, color: 'var(--muted)', marginTop: -4, marginBottom: 14 }}>
-              {checkedItems.length} item{checkedItems.length === 1 ? '' : 's'} matched to bestsellers.
+            <h2 className="section-title">Your grocery cart</h2>
+            <p className="subtitle" style={{ marginTop: -4 }}>
+              {cartItems.length} item{cartItems.length === 1 ? '' : 's'}{checkedItems.length ? ' ticked' : ''} · pick a store
             </p>
 
+            <div className="pill-wrap" style={{ marginBottom: 14 }}>
+              {apps.map((a) => (
+                <button key={a.id} className={`pill ${app.id === a.id ? 'active' : ''}`} onClick={() => setAppId(a.id)}>{a.label}</button>
+              ))}
+            </div>
+
             <div className="cart-list">
-              {checkedItems.map((item) => {
-                const brands = brandsFor(item.name);
-                const pack = inferPack(item.name);
+              {cartItems.map((item) => {
+                const brands = isIndia ? brandsFor(item.name) : [];
                 const selectedBrand = brandOverrides[item.name] || defaultBrandFor(item.name);
                 return (
                   <div key={item.name} className="cart-row">
+                    <FoodImage name={item.name} w={64} h={64} rounded={8} style={{ width: 32, height: 32 }} />
                     <div style={{ flex: 1, minWidth: 0 }}>
-                      <div className="cart-row-name">
-                        <span className="cart-check">✓ Added:</span> {item.name} {pack} <span className="cart-bestseller">(bestseller)</span>
-                      </div>
+                      <div className="cart-row-name">{item.name} <span className="muted">· {inferPack(item.name)}</span></div>
                       {brands.length > 0 && (
-                        <div className="cart-brand-row">
-                          <label className="cart-brand-label">Replace brand</label>
-                          <select
-                            className="cart-brand-select"
-                            value={selectedBrand}
-                            onChange={(e) => setBrand(item.name, e.target.value)}
-                          >
-                            {brands.map((b) => (
-                              <option key={b} value={b}>{b}</option>
-                            ))}
-                          </select>
-                        </div>
+                        <select
+                          className="cart-brand-select"
+                          value={selectedBrand}
+                          onChange={(e) => setBrand(item.name, e.target.value)}
+                          aria-label={`Brand for ${item.name}`}
+                        >
+                          {brands.map((b) => <option key={b} value={b}>{b}</option>)}
+                        </select>
                       )}
                     </div>
+                    <a className="cart-search" href={app.search(searchTerm(item))} target="_blank" rel="noopener noreferrer">Search ↗</a>
                   </div>
                 );
               })}
             </div>
 
-            <div className="row" style={{ marginTop: 18 }}>
-              <button type="button" className="btn btn-ghost btn-block" onClick={() => setCartOpen(false)}>
-                Close
-              </button>
-              <button type="button" className="btn btn-primary btn-block" onClick={openInApp}>
-                Open in {groceryAppLabel}
-              </button>
-            </div>
+            <button className="btn btn-primary btn-block" onClick={openAll} style={{ marginTop: 16 }}>
+              Open all items at once{cartItems.length > MAX_TABS ? ` (first ${MAX_TABS})` : ''}
+            </button>
+            <button className="btn btn-secondary btn-block" onClick={sendToWhatsApp} style={{ marginTop: 8 }}>
+              Send list to WhatsApp
+            </button>
+            <p className="grocery-note">
+              True auto-cart needs each store's API — we're tracking integrations.
+            </p>
+            <button className="btn btn-ghost btn-block" onClick={() => setCartOpen(false)}>Close</button>
           </div>
         </div>
       )}
 
-      {toast && (
-        <div className="toast">{toast}</div>
+      {detailDish && (
+        <RecipeDetail
+          dish={detailDish}
+          serves={profile.familySize || 1}
+          batch={detail.slot === 'dinner' && detailDay.batch}
+          onClose={() => setDetail(null)}
+          onSwap={() => { handleSwap(detail.dayIdx, detail.slot); }}
+        />
       )}
+
+      {toast && <div className="toast">{toast}</div>}
     </div>
   );
 }

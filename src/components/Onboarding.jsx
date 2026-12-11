@@ -4,12 +4,13 @@ import {
   DIET_OPTIONS,
   HEALTH_OPTIONS,
   FASTING_TYPES,
-  GROCERY_APPS,
   GENDER_OPTIONS,
   blankFamilyMember,
   allDishes,
 } from '../utils/profile';
 import { DAYS } from '../utils/planner';
+import { LOCATIONS, appsForLocation } from '../data/groceryApps';
+import { visibleStyles, defaultStylesFor } from '../data/eatingStyles';
 import {
   applyDishFilters,
   blankFilterState,
@@ -20,6 +21,7 @@ import {
   MealTypePills,
   filterByMealType,
 } from './DishFilters';
+import { ProgressBar, PastelCard, Pill, StickyCTA, Wordmark } from './ui';
 
 const CATEGORIES = ['breakfast', 'lunch', 'dinner', 'snack'];
 
@@ -34,21 +36,27 @@ const blankCustom = {
   diet: 'veg',
 };
 
+const showsFasting = (data) =>
+  data.location === 'india' || (data.eatingStyles || []).includes('traditional-indian');
+
 // Build the dynamic step list from current onboarding data.
 const buildSteps = (data) => {
-  const steps = ['name', 'welcome', 'diet'];
+  const steps = ['name', 'location', 'eatingStyles', 'diet'];
   if (data.diet !== 'veg') steps.push('restrictDays');
   steps.push('familySize');
   for (let i = 0; i < (data.familySize || 1); i++) steps.push(`member-${i}`);
-  steps.push('fastingPrompt');
-  if (data.observesFasting) steps.push('fastingDays', 'fastingType');
+  if (showsFasting(data)) {
+    steps.push('fastingPrompt');
+    if (data.observesFasting) steps.push('fastingDays', 'fastingType');
+  }
   steps.push('eatOut', 'health', 'patterns', 'dishPool', 'groceryApp', 'done');
   return steps;
 };
 
-export default function Onboarding({ onComplete }) {
-  const [data, setData] = useState(defaultProfile());
+export default function Onboarding({ initial, onComplete }) {
+  const [data, setData] = useState(() => ({ ...defaultProfile(), ...(initial || {}) }));
   const [stepId, setStepId] = useState('name');
+  const [stylesTouched, setStylesTouched] = useState(false);
 
   // dish-pool step local state
   const [search, setSearch] = useState('');
@@ -64,7 +72,6 @@ export default function Onboarding({ onComplete }) {
 
   const update = (patch) => setData((d) => {
     const next = { ...d, ...patch };
-    // Keep familyMembers array length aligned with familySize.
     if (patch.familySize !== undefined) {
       const size = Math.max(1, Math.min(10, patch.familySize));
       const current = next.familyMembers || [];
@@ -92,20 +99,20 @@ export default function Onboarding({ onComplete }) {
   const next = () => {
     const nextSteps = buildSteps(data);
     const i = nextSteps.indexOf(stepId);
-    const target = nextSteps[Math.min(i + 1, nextSteps.length - 1)];
-    setStepId(target);
+    setStepId(nextSteps[Math.min(i + 1, nextSteps.length - 1)]);
   };
 
   const back = () => {
     const i = steps.indexOf(stepId);
-    const target = steps[Math.max(i - 1, 0)];
-    setStepId(target);
+    setStepId(steps[Math.max(i - 1, 0)]);
   };
 
   const stepValid = () => {
     switch (stepId) {
       case 'name':
         return !!(data.userName && data.userName.trim());
+      case 'location':
+        return !!data.location;
       case 'diet':
         return !!data.diet;
       case 'groceryApp':
@@ -120,7 +127,33 @@ export default function Onboarding({ onComplete }) {
     }
   };
 
-  const finish = () => onComplete(data);
+  const finish = () => {
+    const nights = Object.values(data.eatOutNights || {}).filter(Boolean).length;
+    // Fasting can only be on if its step was shown.
+    const fastingOk = showsFasting(data);
+    onComplete({
+      ...data,
+      eatOutPerWeek: nights,
+      observesFasting: fastingOk ? data.observesFasting : false,
+      fastingDays: fastingOk ? data.fastingDays : {},
+      eatingStyles: (data.eatingStyles || []).filter((id) => id !== 'fasting' || fastingOk),
+    });
+  };
+
+  const chooseLocation = (loc) => {
+    const apps = appsForLocation(loc);
+    update({
+      location: loc,
+      groceryApp: apps.some((a) => a.id === data.groceryApp) ? data.groceryApp : apps[0].id,
+      ...(stylesTouched ? {} : { eatingStyles: defaultStylesFor(loc) }),
+    });
+  };
+
+  const toggleStyle = (id) => {
+    setStylesTouched(true);
+    const cur = data.eatingStyles || [];
+    update({ eatingStyles: cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id] });
+  };
 
   const toggleHealth = (id) => {
     let nextH;
@@ -138,6 +171,10 @@ export default function Onboarding({ onComplete }) {
 
   const toggleFastingDay = (day) => {
     update({ fastingDays: { ...data.fastingDays, [day]: !data.fastingDays[day] } });
+  };
+
+  const toggleEatOutNight = (day) => {
+    update({ eatOutNights: { ...data.eatOutNights, [day]: !data.eatOutNights?.[day] } });
   };
 
   const toggleRestrictDay = (day) => {
@@ -190,6 +227,8 @@ export default function Onboarding({ onComplete }) {
       mainIngredient: 'mixed',
       proteinHeavy: false,
       carbHeavy: false,
+      cuisine: 'indian',
+      eatingStyle: null,
     };
     setData((d) => ({
       ...d,
@@ -200,43 +239,40 @@ export default function Onboarding({ onComplete }) {
     setCustomSheet(false);
   };
 
-  const nameCaptured = !!(data.userName && data.userName.trim());
   const isFirst = stepId === 'name';
   const isLast = stepId === 'done';
-  const isSkippable = !isFirst && !isLast && stepId !== 'diet' && stepId !== 'groceryApp' && !stepId.startsWith('member-');
+  const isSkippable = !isFirst && !isLast && !['diet', 'groceryApp', 'location'].includes(stepId) && !stepId.startsWith('member-');
 
   const memberIdx = stepId.startsWith('member-') ? Number(stepId.split('-')[1]) : -1;
   const member = memberIdx >= 0 ? (data.familyMembers?.[memberIdx] || blankFamilyMember()) : null;
+  const styles = visibleStyles(data.location, data.eatingStyles);
+  const groceryApps = appsForLocation(data.location);
 
   return (
     <div className="onb">
-      {nameCaptured && stepId !== 'name' && (
-        <div className="onb-greeting">Welcome {data.userName.trim()}</div>
-      )}
+      <ProgressBar value={(stepIdx + 1) / totalSteps} />
 
-      <div className="onb-progress">
-        <div className="onb-progress-meta">
-          <span>Step {stepIdx + 1} of {totalSteps}</span>
-          {isSkippable && (
-            <span style={{ cursor: 'pointer' }} onClick={next}>Skip</span>
-          )}
-        </div>
-        <div className="onb-progress-bar">
-          <div className="onb-progress-fill" style={{ width: `${((stepIdx + 1) / totalSteps) * 100}%` }} />
-        </div>
+      <div className="onb-topbar">
+        {!isFirst && !isLast ? (
+          <button className="onb-back" onClick={back} aria-label="Back">←</button>
+        ) : <span />}
+        <Wordmark size={22} />
+        {isSkippable ? (
+          <button className="onb-skip-link" onClick={next}>Skip</button>
+        ) : <span />}
       </div>
 
-      <div className="onb-body">
+      <div className="onb-body" key={stepId}>
         {stepId === 'name' && (
           <>
-            <div className="onb-welcome-mark">◯</div>
-            <h1 className="onb-question">What's your name?</h1>
-            <p className="onb-help">We'll personalize your weekly plan.</p>
+            <h1 className="display">Plan your week.<br />Eat well.</h1>
+            <p className="subtitle">First, what should we call you?</p>
             <div className="onb-content">
               <input
-                className="input"
+                className="input input-lg"
                 value={data.userName}
                 onChange={(e) => update({ userName: e.target.value })}
+                onKeyDown={(e) => { if (e.key === 'Enter' && stepValid()) next(); }}
                 placeholder="Your name"
                 autoFocus
               />
@@ -244,60 +280,77 @@ export default function Onboarding({ onComplete }) {
           </>
         )}
 
-        {stepId === 'welcome' && (
+        {stepId === 'location' && (
           <>
-            <div className="onb-welcome-mark">◯</div>
-            <h1 className="onb-question">Welcome {data.userName.trim()}!</h1>
-            <p className="onb-help">Let's set up your weekly meal plan.</p>
+            <h1 className="display">Where do you cook, {data.userName.trim()}?</h1>
+            <p className="subtitle">We'll match grocery apps, prices and dishes to where you are.</p>
+            <div className="onb-content pill-wrap">
+              {LOCATIONS.map((l) => (
+                <Pill key={l.id} active={data.location === l.id} onClick={() => chooseLocation(l.id)}>
+                  <span aria-hidden>{l.flag}</span> {l.label}
+                </Pill>
+              ))}
+            </div>
+          </>
+        )}
+
+        {stepId === 'eatingStyles' && (
+          <>
+            <h1 className="display">How does your household eat?</h1>
+            <p className="subtitle">Pick a mix. You can tweak this anytime.</p>
+            <div className="onb-content pastel-grid">
+              {styles.map((st, i) => (
+                <PastelCard
+                  key={st.id}
+                  index={i}
+                  icon={st.emoji}
+                  label={st.label}
+                  sub={st.desc}
+                  active={(data.eatingStyles || []).includes(st.id)}
+                  onClick={() => toggleStyle(st.id)}
+                />
+              ))}
+            </div>
           </>
         )}
 
         {stepId === 'diet' && (
           <>
-            <h1 className="onb-question">What's your diet?</h1>
-            <p className="onb-help">We'll use this to filter the dishes we suggest.</p>
-            <div className="onb-content">
-              <div className="option-grid">
-                {DIET_OPTIONS.map((d) => (
-                  <div
-                    key={d.id}
-                    className={`option-pill ${data.diet === d.id ? 'selected' : ''}`}
-                    onClick={() => update({ diet: d.id })}
-                  >
-                    {d.label}
-                  </div>
-                ))}
-              </div>
+            <h1 className="display">What's your diet?</h1>
+            <p className="subtitle">We'll only suggest dishes that fit.</p>
+            <div className="onb-content pastel-grid pastel-grid-3">
+              {DIET_OPTIONS.map((d, i) => (
+                <PastelCard
+                  key={d.id}
+                  index={i + 2}
+                  icon={d.emoji}
+                  label={d.label}
+                  active={data.diet === d.id}
+                  onClick={() => update({ diet: d.id })}
+                />
+              ))}
             </div>
           </>
         )}
 
         {stepId === 'restrictDays' && (
           <>
-            <h1 className="onb-question">
-              Which days do you NOT eat {data.diet === 'egg' ? 'eggs' : 'non-veg/eggs'}?
+            <h1 className="display">
+              Any days without {data.diet === 'egg' ? 'eggs' : 'meat or eggs'}?
             </h1>
-            <p className="onb-help">Those days will get veg dishes only — regardless of your dish pool.</p>
-            <div className="onb-content">
-              <div className="option-grid">
-                {DAYS.map((d) => (
-                  <div
-                    key={d}
-                    className={`option-pill ${data.nonVegRestrictedDays?.[d] ? 'selected' : ''}`}
-                    onClick={() => toggleRestrictDay(d)}
-                  >
-                    {d}
-                  </div>
-                ))}
-              </div>
+            <p className="subtitle">Those days get veg dishes only.</p>
+            <div className="onb-content pill-wrap">
+              {DAYS.map((d) => (
+                <Pill key={d} active={!!data.nonVegRestrictedDays?.[d]} onClick={() => toggleRestrictDay(d)}>{d}</Pill>
+              ))}
             </div>
           </>
         )}
 
         {stepId === 'familySize' && (
           <>
-            <h1 className="onb-question">How many people in your family?</h1>
-            <p className="onb-help">We'll scale grocery quantities later.</p>
+            <h1 className="display">How many people are you cooking for?</h1>
+            <p className="subtitle">We'll scale portions and groceries.</p>
             <div className="onb-content">
               <div className="stepper">
                 <button
@@ -318,8 +371,8 @@ export default function Onboarding({ onComplete }) {
 
         {stepId.startsWith('member-') && member && (
           <>
-            <h1 className="onb-question">Family member {memberIdx + 1} of {data.familySize}</h1>
-            <p className="onb-help">Used for portion size calculation.</p>
+            <h1 className="display">Person {memberIdx + 1} of {data.familySize}</h1>
+            <p className="subtitle">Used for portion sizes.</p>
             <div className="onb-content">
               <label className="label">Name (optional)</label>
               <input
@@ -328,7 +381,6 @@ export default function Onboarding({ onComplete }) {
                 onChange={(e) => updateMember(memberIdx, { name: e.target.value })}
                 placeholder="e.g. Aarav"
               />
-
               <label className="label">Age</label>
               <input
                 className="input"
@@ -338,17 +390,10 @@ export default function Onboarding({ onComplete }) {
                 value={member.age}
                 onChange={(e) => updateMember(memberIdx, { age: Number(e.target.value) || 0 })}
               />
-
               <label className="label">Gender</label>
-              <div className="option-grid">
+              <div className="pill-wrap">
                 {GENDER_OPTIONS.map((g) => (
-                  <div
-                    key={g.id}
-                    className={`option-pill ${member.gender === g.id ? 'selected' : ''}`}
-                    onClick={() => updateMember(memberIdx, { gender: g.id })}
-                  >
-                    {g.label}
-                  </div>
+                  <Pill key={g.id} active={member.gender === g.id} onClick={() => updateMember(memberIdx, { gender: g.id })}>{g.label}</Pill>
                 ))}
               </div>
             </div>
@@ -357,117 +402,74 @@ export default function Onboarding({ onComplete }) {
 
         {stepId === 'fastingPrompt' && (
           <>
-            <h1 className="onb-question">Do you observe fasting?</h1>
-            <p className="onb-help">We'll swap in vrat-friendly dishes on fasting days.</p>
-            <div className="onb-content">
-              <div className="option-grid">
-                <div
-                  className={`option-pill ${data.observesFasting === true ? 'selected' : ''}`}
-                  onClick={() => update({ observesFasting: true })}
-                >Yes</div>
-                <div
-                  className={`option-pill ${data.observesFasting === false ? 'selected' : ''}`}
-                  onClick={() => update({ observesFasting: false, fastingDays: {} })}
-                >No</div>
-              </div>
+            <h1 className="display">Do you observe fasting?</h1>
+            <p className="subtitle">We'll swap in vrat-friendly dishes on those days.</p>
+            <div className="onb-content pill-wrap">
+              <Pill active={data.observesFasting === true} onClick={() => update({ observesFasting: true })}>Yes</Pill>
+              <Pill active={data.observesFasting === false} onClick={() => update({ observesFasting: false, fastingDays: {} })}>No</Pill>
             </div>
           </>
         )}
 
         {stepId === 'fastingDays' && (
           <>
-            <h1 className="onb-question">Which days do you fast?</h1>
-            <p className="onb-help">Pick all that apply.</p>
-            <div className="onb-content">
-              <div className="option-grid">
-                {DAYS.map((d) => (
-                  <div
-                    key={d}
-                    className={`option-pill ${data.fastingDays[d] ? 'selected' : ''}`}
-                    onClick={() => toggleFastingDay(d)}
-                  >
-                    {d}
-                  </div>
-                ))}
-              </div>
+            <h1 className="display">Which days do you fast?</h1>
+            <p className="subtitle">Pick all that apply.</p>
+            <div className="onb-content pill-wrap">
+              {DAYS.map((d) => (
+                <Pill key={d} active={!!data.fastingDays[d]} onClick={() => toggleFastingDay(d)}>{d}</Pill>
+              ))}
             </div>
           </>
         )}
 
         {stepId === 'fastingType' && (
           <>
-            <h1 className="onb-question">What type of fasting?</h1>
-            <p className="onb-help">Pick one. You can always change it later.</p>
-            <div className="onb-content">
-              <div className="option-grid">
-                {FASTING_TYPES.map((f) => (
-                  <div
-                    key={f.id}
-                    className={`option-pill ${data.fastingType === f.id ? 'selected' : ''}`}
-                    onClick={() => update({ fastingType: f.id })}
-                  >
-                    {f.label}
-                  </div>
-                ))}
-              </div>
+            <h1 className="display">What type of fast?</h1>
+            <p className="subtitle">You can change this later.</p>
+            <div className="onb-content pill-wrap">
+              {FASTING_TYPES.map((f) => (
+                <Pill key={f.id} active={data.fastingType === f.id} onClick={() => update({ fastingType: f.id })}>{f.label}</Pill>
+              ))}
             </div>
           </>
         )}
 
         {stepId === 'eatOut' && (
           <>
-            <h1 className="onb-question">How many times per week do you eat out?</h1>
-            <p className="onb-help">We'll plan the rest at home.</p>
-            <div className="onb-content">
-              <div className="slider-readout">
-                {data.eatOutPerWeek} {data.eatOutPerWeek === 1 ? 'time' : 'times'}
-              </div>
-              <input
-                className="slider"
-                type="range"
-                min={0}
-                max={7}
-                value={data.eatOutPerWeek}
-                onChange={(e) => update({ eatOutPerWeek: Number(e.target.value) })}
-              />
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--muted)', marginTop: 8 }}>
-                <span>0</span><span>7</span>
-              </div>
+            <h1 className="display">Which nights do you eat out?</h1>
+            <p className="subtitle">We'll leave those dinners free.</p>
+            <div className="onb-content pill-wrap">
+              {DAYS.map((d) => (
+                <Pill key={d} active={!!data.eatOutNights?.[d]} onClick={() => toggleEatOutNight(d)}>{d}</Pill>
+              ))}
             </div>
           </>
         )}
 
         {stepId === 'health' && (
           <>
-            <h1 className="onb-question">Any health conditions?</h1>
-            <p className="onb-help">Select all that apply. We'll adjust suggestions over time.</p>
-            <div className="onb-content">
-              <div className="option-grid">
-                {HEALTH_OPTIONS.map((h) => (
-                  <div
-                    key={h.id}
-                    className={`option-pill ${data.health.includes(h.id) ? 'selected' : ''}`}
-                    onClick={() => toggleHealth(h.id)}
-                  >
-                    {h.label}
-                  </div>
-                ))}
-              </div>
+            <h1 className="display">Any health needs?</h1>
+            <p className="subtitle">Select all that apply.</p>
+            <div className="onb-content pill-wrap">
+              {HEALTH_OPTIONS.map((h) => (
+                <Pill key={h.id} active={data.health.includes(h.id)} onClick={() => toggleHealth(h.id)}>{h.label}</Pill>
+              ))}
             </div>
           </>
         )}
 
         {stepId === 'patterns' && (
           <>
-            <h1 className="onb-question">Tell us your usual eating patterns.</h1>
-            <p className="onb-help">We'll use this to suggest dishes.</p>
+            <h1 className="display">Anything else about how you eat?</h1>
+            <p className="subtitle">Optional. This layers on top of the styles you picked.</p>
             <div className="onb-content">
               <textarea
                 className="textarea"
-                rows={6}
+                rows={5}
                 value={data.eatingPatterns}
                 onChange={(e) => update({ eatingPatterns: e.target.value })}
-                placeholder="e.g. We eat eggs and bread on weekdays, poha/upma/misal on weekends, dal-chawal usually for dinner..."
+                placeholder="e.g. eggs on weekdays, poha on weekends, dal-chawal for dinner…"
               />
             </div>
           </>
@@ -475,8 +477,8 @@ export default function Onboarding({ onComplete }) {
 
         {stepId === 'dishPool' && (
           <>
-            <h1 className="onb-question">Curate your dish pool</h1>
-            <p className="onb-help">All dishes are on by default. Toggle off the ones you'd rather skip.</p>
+            <h1 className="display">Curate your dish pool</h1>
+            <p className="subtitle">Everything is on by default. Switch off anything you'd rather skip.</p>
             <div className="onb-content">
               <MealTypePills value={poolMealType} onChange={setPoolMealType} />
 
@@ -554,51 +556,36 @@ export default function Onboarding({ onComplete }) {
 
         {stepId === 'groceryApp' && (
           <>
-            <h1 className="onb-question">Your preferred grocery app?</h1>
-            <p className="onb-help">We'll send the whole grocery list there with one tap.</p>
-            <div className="onb-content">
-              <div className="option-grid">
-                {GROCERY_APPS.map((g) => (
-                  <div
-                    key={g.id}
-                    className={`option-pill ${data.groceryApp === g.id ? 'selected' : ''}`}
-                    onClick={() => update({ groceryApp: g.id })}
-                  >
-                    {g.label}
-                  </div>
-                ))}
-              </div>
+            <h1 className="display">Where do you buy groceries?</h1>
+            <p className="subtitle">Your list will open there, pre-searched.</p>
+            <div className="onb-content pill-wrap">
+              {groceryApps.map((g) => (
+                <Pill key={g.id} active={data.groceryApp === g.id} onClick={() => update({ groceryApp: g.id })}>{g.label}</Pill>
+              ))}
             </div>
           </>
         )}
 
         {stepId === 'done' && (
-          <>
-            <div className="onb-welcome-mark">✓</div>
-            <h1 className="onb-question">All set, {data.userName.trim()}!</h1>
-            <p className="onb-help">Tap to start planning.</p>
-          </>
+          <div className="onb-done">
+            <div className="onb-done-mark" aria-hidden>🥣</div>
+            <h1 className="display">All set, {data.userName.trim()}.</h1>
+            <p className="subtitle">Your first week is one tap away.</p>
+          </div>
         )}
       </div>
 
-      <div className="onb-actions">
-        {!isFirst && !isLast && (
-          <button className="btn btn-ghost" onClick={back}>Back</button>
-        )}
+      <StickyCTA>
         {!isLast ? (
-          <button
-            className="btn btn-primary"
-            onClick={next}
-            disabled={!stepValid()}
-          >
-            {stepId === 'name' ? 'Continue' : 'Next'}
+          <button className="btn-cta" onClick={next} disabled={!stepValid()}>
+            Continue
           </button>
         ) : (
-          <button className="btn btn-primary" onClick={finish}>
+          <button className="btn-cta" onClick={finish}>
             Start planning
           </button>
         )}
-      </div>
+      </StickyCTA>
 
       {customSheet && (
         <div className="sheet-backdrop" onClick={() => setCustomSheet(false)}>

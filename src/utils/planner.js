@@ -1,4 +1,5 @@
 import { enabledDishes } from './profile';
+import { styleById } from '../data/eatingStyles';
 
 export const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 export const SLOTS = ['breakfast', 'lunch', 'dinner'];
@@ -79,42 +80,126 @@ export const parseEatingPatterns = (text) => {
 
 const dayType = (day) => (WEEKEND_DAYS.has(day) ? 'weekend' : 'weekday');
 
-const scoreCandidate = (dish, slot, day, recent, prefs) => {
+// gap = dayIdx - lastDayUsed. gap 4 means 3 days unused already: today is the last chance.
+const STYLE_GAP_SOFT = 2;
+const STYLE_GAP_STRONG = 3;
+const STYLE_GAP_FORCE = 4;
+const REGULAR_BOOST = 15;
+
+// ---- Regulars: dishes cooked 2+ times in the last 14 days ----
+export const regularCounts = (history = [], days = 14) => {
+  const cutoff = Date.now() - days * 86400000;
+  const counts = {};
+  history.forEach((h) => {
+    if (h.status !== 'cooked' || !h.dishName) return;
+    if (new Date(h.date).getTime() < cutoff) return;
+    counts[h.dishName] = (counts[h.dishName] || 0) + 1;
+  });
+  return counts;
+};
+
+export const topRegulars = (history = [], n = 5) => {
+  const counts = {};
+  history.forEach((h) => {
+    if (h.status === 'cooked' && h.dishName) counts[h.dishName] = (counts[h.dishName] || 0) + 1;
+  });
+  return Object.entries(counts)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, n)
+    .map(([name, count]) => ({ name, count }));
+};
+
+// Build the shared scoring context for a profile.
+const buildContext = (profile, opts = {}) => {
+  const selected = Array.isArray(profile.eatingStyles) && profile.eatingStyles.length
+    ? profile.eatingStyles
+    : null;
+  return {
+    selected,
+    styleSet: selected ? new Set(selected) : null,
+    prefs: parseEatingPatterns(profile.eatingPatterns || ''),
+    regulars: regularCounts(opts.history || []),
+  };
+};
+
+const styleAllowed = (dish, ctx) =>
+  !ctx.styleSet || !dish.eatingStyle || ctx.styleSet.has(dish.eatingStyle);
+
+// Restrict a slot pool to the user's eating styles; fall back to everything if that leaves nothing.
+const styledPool = (slotPool, ctx) => {
+  if (!ctx.styleSet) return slotPool;
+  const styled = slotPool.filter((d) => styleAllowed(d, ctx));
+  return styled.length ? styled : slotPool;
+};
+
+const lastSeenStyles = (plan, upToIdx) => {
+  const last = {};
+  for (let d = 0; d < upToIdx; d++) {
+    SLOTS.forEach((s) => {
+      const m = plan[d]?.[s];
+      if (m?.eatingStyle) last[m.eatingStyle] = d;
+    });
+  }
+  return last;
+};
+
+const scoreCandidate = (dish, slot, dayIdx, day, recent, ctx, lastSeen = {}) => {
+  const dayName = DAYS[dayIdx];
   let score = 0;
-  if (recent.has(dish.id)) score -= 10;
-  if (prefs && prefs.length) {
-    const dt = dayType(day);
-    prefs.forEach((p) => {
+  const isRecent = recent.has(dish.id);
+  if (isRecent) score -= 10;
+
+  // Free-text patterns layer on top of structured styles.
+  if (ctx.prefs.length) {
+    const dt = dayType(dayName);
+    ctx.prefs.forEach((p) => {
       if (!p.match.test(dish.name)) return;
-      // Slot constraint: if pref names a slot, only count when slot matches.
       if (p.slot && p.slot !== slot) return;
-      // Day-type constraint: if pref names weekday/weekend, only count when matched.
       if (p.dayType && p.dayType !== dt) return;
       score += 5;
     });
   }
-  // Tiny random tiebreaker so we don't always grab the same first match.
-  score += Math.random() * 0.01;
+
+  const style = dish.eatingStyle;
+  if (style === 'weekend') score += WEEKEND_DAYS.has(dayName) ? 4 : -4;
+
+  // Keep every selected style in rotation.
+  if (ctx.selected && ctx.selected.length > 1 && style && ctx.styleSet.has(style)) {
+    const gap = dayIdx - (lastSeen[style] ?? -1);
+    // If tomorrow every slot this style fits is eaten out, today is already the last chance.
+    const next = DAYS[dayIdx + 1];
+    const fits = styleById(style)?.slots || SLOTS;
+    const blockedTomorrow = next && fits.every((sl) => (ctx.eatOutSlots?.[next] || []).includes(sl));
+    const forceAt = blockedTomorrow ? STYLE_GAP_STRONG : STYLE_GAP_FORCE;
+    if (gap >= forceAt) score += 100;
+    else if (gap >= STYLE_GAP_STRONG) score += 12;
+    else if (gap >= STYLE_GAP_SOFT) score += 4;
+  }
+  // Mild preference for mixing styles within a day.
+  if (style && sameDayMeals(day).some((m) => m.eatingStyle === style)) score -= 1.5;
+
+  if (!isRecent && (ctx.regulars[dish.name] || 0) >= 2) score += REGULAR_BOOST;
+
+  score += Math.random() * 0.5;
   return score;
 };
 
-const pickWithRules = (candidates, plan, dayIdx, day, slot, prefs) => {
-  if (!candidates.length) return null;
-  const recent = recentIdsForDay(plan, dayIdx);
-  // HARD rule: never violate ingredient clash.
-  const safe = candidates.filter((d) => !violatesIngredientClash(d, day));
-  if (!safe.length) return null;
-  // Score every safe candidate, pick highest.
+const pickBest = (candidates, slot, dayIdx, day, recent, ctx, lastSeen) => {
   let best = null;
   let bestScore = -Infinity;
-  safe.forEach((d) => {
-    const s = scoreCandidate(d, slot, DAYS[dayIdx], recent, prefs);
-    if (s > bestScore) {
-      bestScore = s;
-      best = d;
-    }
+  candidates.forEach((d) => {
+    const s = scoreCandidate(d, slot, dayIdx, day, recent, ctx, lastSeen);
+    if (s > bestScore) { bestScore = s; best = d; }
   });
   return best;
+};
+
+const pickWithRules = (candidates, plan, dayIdx, day, slot, ctx) => {
+  if (!candidates.length) return null;
+  const recent = recentIdsForDay(plan, dayIdx);
+  const safe = candidates.filter((d) => !violatesIngredientClash(d, day));
+  if (!safe.length) return null;
+  return pickBest(safe, slot, dayIdx, day, recent, ctx, lastSeenStyles(plan, dayIdx));
 };
 
 const filterForDay = (slotPool, { isFasting, vegOnly }) => {
@@ -124,78 +209,131 @@ const filterForDay = (slotPool, { isFasting, vegOnly }) => {
   return candidates;
 };
 
-// If breakfast is carbHeavy && !proteinHeavy, force at least one of
-// lunch/dinner to be proteinHeavy.
-const ensureProteinBalance = (day, bySlot, plan, dayIdx, dayCtx, prefs) => {
+// If breakfast is carbHeavy && !proteinHeavy, force at least one of lunch/dinner to be proteinHeavy.
+const ensureProteinBalance = (day, bySlot, plan, dayIdx, dayCtx, ctx) => {
   const breakfast = day.breakfast;
   if (!breakfast || !breakfast.carbHeavy || breakfast.proteinHeavy) return;
+  if (day.lunch?.proteinHeavy || day.dinner?.proteinHeavy) return;
 
-  const lunchIsProtein = day.lunch && day.lunch.proteinHeavy;
-  const dinnerIsProtein = day.dinner && day.dinner.proteinHeavy;
-  if (lunchIsProtein || dinnerIsProtein) return;
-
-  for (const slot of ['dinner', 'lunch']) {
-    const current = day[slot];
-    const candidates = filterForDay(bySlot[slot] || [], dayCtx)
-      .filter((d) => d.proteinHeavy && d.id !== current?.id);
-
-    const tempDay = { ...day };
-    delete tempDay[slot];
-    const valid = candidates.filter((d) => !violatesIngredientClash(d, tempDay));
-    if (valid.length) {
-      const recent = recentIdsForDay(plan, dayIdx);
-      let best = null;
-      let bestScore = -Infinity;
-      valid.forEach((d) => {
-        const s = scoreCandidate(d, slot, DAYS[dayIdx], recent, prefs);
-        if (s > bestScore) { bestScore = s; best = d; }
-      });
-      if (best) {
-        day[slot] = best;
-        return;
+  // Pass 1 keeps the replaced dish's eating style (so style rotation isn't undone); pass 2 allows any.
+  for (const sameStyle of [true, false]) {
+    for (const slot of ['dinner', 'lunch']) {
+      if (day.eatOut?.[slot] || !day[slot]) continue;
+      const current = day[slot];
+      const candidates = filterForDay(bySlot[slot] || [], dayCtx)
+        .filter((d) => d.proteinHeavy && d.id !== current?.id)
+        .filter((d) => !sameStyle || d.eatingStyle === current.eatingStyle);
+      const tempDay = { ...day };
+      delete tempDay[slot];
+      const valid = candidates.filter((d) => !violatesIngredientClash(d, tempDay));
+      if (valid.length) {
+        const best = pickBest(valid, slot, dayIdx, tempDay, recentIdsForDay(plan, dayIdx), ctx, lastSeenStyles(plan, dayIdx));
+        if (best) { day[slot] = best; return; }
       }
+    }
+    // Only fall through to style-breaking swaps when no selected style is overdue.
+    if (sameStyle && ctx.selected && ctx.selected.length > 1) {
+      const last = lastSeenStyles(plan, dayIdx);
+      const overdue = ctx.selected.some((st) => dayIdx - (last[st] ?? -1) >= STYLE_GAP_STRONG
+        && SLOTS.some((sl) => day[sl]?.eatingStyle === st));
+      if (overdue) return;
     }
   }
 };
 
-export const generatePlan = (profile) => {
+const slotPools = (profile, ctx) => {
   const pool = enabledDishes(profile).filter((d) => dietAllows(profile.diet, d.diet));
-  const fastingMap = profile.observesFasting ? (profile.fastingDays || {}) : {};
-  const nonVegRestricted = profile.nonVegRestrictedDays || {};
-  const prefs = parseEatingPatterns(profile.eatingPatterns || '');
-
-  const bySlot = {
+  const raw = {
     breakfast: pool.filter((d) => d.category === 'breakfast'),
     lunch: pool.filter((d) => d.category === 'lunch'),
     dinner: pool.filter((d) => d.category === 'dinner'),
   };
+  return {
+    raw, // unstyled — used on fasting days, where vrat rules beat eating styles
+    styled: {
+      breakfast: styledPool(raw.breakfast, ctx),
+      lunch: styledPool(raw.lunch, ctx),
+      dinner: styledPool(raw.dinner, ctx),
+    },
+  };
+};
 
-  const plan = [];
-  DAYS.forEach((day, idx) => {
-    const isFasting = !!fastingMap[day];
-    const vegOnly = profile.diet !== 'veg' && !!nonVegRestricted[day];
-    const dayCtx = { isFasting, vegOnly };
-    const meals = { fasting: isFasting, vegOnly };
-    SLOTS.forEach((slot) => {
-      const candidates = filterForDay(bySlot[slot] || [], dayCtx);
-      meals[slot] = pickWithRules(candidates, plan, idx, meals, slot, prefs);
-    });
-    ensureProteinBalance(meals, bySlot, plan, idx, dayCtx, prefs);
-    plan.push(meals);
+// eatOutSlots: { Mon: ['dinner'] | ['all'], ... } merged from onboarding nights + calendar.
+export const eatOutSlotsFor = (profile, calendarSlots = {}) => {
+  const out = {};
+  DAYS.forEach((d) => {
+    const slots = new Set(calendarSlots[d] || []);
+    if (profile.eatOutNights?.[d]) slots.add('dinner');
+    if (slots.has('all')) SLOTS.forEach((s) => slots.add(s));
+    slots.delete('all');
+    if (slots.size) out[d] = Array.from(slots);
   });
+  return out;
+};
 
+const buildDay = (profile, pools, plan, idx, baseCtx, eatOutSlots) => {
+  const ctx = { ...baseCtx, eatOutSlots };
+  const dayName = DAYS[idx];
+  const fastingMap = profile.observesFasting ? (profile.fastingDays || {}) : {};
+  const isFasting = !!fastingMap[dayName];
+  const vegOnly = profile.diet !== 'veg' && !!profile.nonVegRestrictedDays?.[dayName];
+  const dayCtx = { isFasting, vegOnly };
+  const eatOut = {};
+  (eatOutSlots[dayName] || []).forEach((s) => { eatOut[s] = true; });
+  const meals = { fasting: isFasting, vegOnly, eatOut };
+  const source = isFasting ? pools.raw : pools.styled;
+  SLOTS.forEach((slot) => {
+    if (eatOut[slot]) { meals[slot] = null; return; }
+    meals[slot] = pickWithRules(filterForDay(source[slot] || [], dayCtx), plan, idx, meals, slot, ctx);
+  });
+  ensureProteinBalance(meals, source, plan, idx, dayCtx, ctx);
+  return meals;
+};
+
+// Mark weekday dinners that come from the Sunday batch cook (solo households only).
+const applyBatch = (plan, profile) => {
+  const bp = profile.batchPrep || {};
+  if (!(bp.enabled && Number(profile.familySize) === 1)) return plan;
+  let left = Math.max(2, Math.min(5, Number(bp.count) || 3));
+  plan.forEach((day, idx) => {
+    if (left <= 0 || idx > 4) return; // Mon–Fri only
+    if (day.eatOut?.dinner || day.fasting || !day.dinner) return;
+    day.batch = true;
+    left -= 1;
+  });
   return plan;
 };
 
-export const swapDish = (profile, plan, dayIdx, slot) => {
-  const pool = enabledDishes(profile).filter((d) => dietAllows(profile.diet, d.diet));
+// opts: { history, calendarSlots }
+export const generatePlan = (profile, opts = {}) => {
+  const ctx = buildContext(profile, opts);
+  const pools = slotPools(profile, ctx);
+  const eatOutSlots = eatOutSlotsFor(profile, opts.calendarSlots);
+  const plan = [];
+  DAYS.forEach((_, idx) => plan.push(buildDay(profile, pools, plan, idx, ctx, eatOutSlots)));
+  return applyBatch(plan, profile);
+};
+
+// "Just today" — 3 meals for today only, portions for 1.
+export const generateToday = (profile, opts = {}) => {
+  const ctx = buildContext(profile, opts);
+  const pools = slotPools(profile, ctx);
+  const idx = todayIndex();
+  const eatOutSlots = eatOutSlotsFor(profile, opts.calendarSlots);
+  // Pad earlier days with the week plan (if any) so recency rules still apply.
+  const scaffold = (opts.weekPlan || []).slice(0, idx);
+  while (scaffold.length < idx) scaffold.push({});
+  const day = buildDay(profile, pools, scaffold, idx, ctx, eatOutSlots);
+  return { ...day, dayIdx: idx, day: DAYS[idx], date: new Date().toDateString(), serves: 1 };
+};
+
+export const swapDish = (profile, plan, dayIdx, slot, opts = {}) => {
+  const ctx = buildContext(profile, opts);
+  const pools = slotPools(profile, ctx);
   const day = plan[dayIdx];
-  const isFasting = !!day.fasting;
-  const vegOnly = !!day.vegOnly;
-  const slotDishes = pool.filter((d) => d.category === slot);
-  const candidates = filterForDay(slotDishes, { isFasting, vegOnly });
+  const source = day.fasting ? pools.raw : pools.styled;
+  const candidates = filterForDay(source[slot] || [], { isFasting: !!day.fasting, vegOnly: !!day.vegOnly });
   const current = day[slot];
-  const prefs = parseEatingPatterns(profile.eatingPatterns || '');
 
   const recent = new Set();
   for (let i = Math.max(0, dayIdx - NO_REPEAT_WINDOW); i <= Math.min(plan.length - 1, dayIdx + NO_REPEAT_WINDOW); i++) {
@@ -208,19 +346,9 @@ export const swapDish = (profile, plan, dayIdx, slot) => {
 
   const dayMinusSlot = { ...day };
   delete dayMinusSlot[slot];
-
-  // Hard clash filter, then pick best by score.
-  const safe = candidates
-    .filter((d) => d.id !== current?.id && !violatesIngredientClash(d, dayMinusSlot));
+  const safe = candidates.filter((d) => d.id !== current?.id && !violatesIngredientClash(d, dayMinusSlot));
   if (!safe.length) return current;
-
-  let best = null;
-  let bestScore = -Infinity;
-  safe.forEach((d) => {
-    const s = scoreCandidate(d, slot, DAYS[dayIdx], recent, prefs);
-    if (s > bestScore) { bestScore = s; best = d; }
-  });
-  return best || current;
+  return pickBest(safe, slot, dayIdx, dayMinusSlot, recent, ctx, lastSeenStyles(plan, dayIdx)) || current;
 };
 
 export const dayTotals = (day) => {
@@ -280,9 +408,21 @@ export const buildPrepTimeline = (plan) => {
     ],
   });
 
+  const batchDays = plan.map((d, i) => (d.batch ? i : -1)).filter((i) => i >= 0);
+  if (batchDays.length) {
+    blocks.push({
+      when: 'Sunday',
+      title: 'Batch cook (~2 hrs)',
+      items: [
+        ...batchDays.map((i) => `${DAYS[i]} dinner: ${plan[i].dinner?.name} — cook, cool, box`),
+        'Label boxes by day. Freeze anything past Wednesday.',
+      ],
+    });
+  }
+
   plan.forEach((day, idx) => {
     const longPrep = SLOTS
-      .map((s) => day[s])
+      .map((s) => (day.batch && s === 'dinner' ? null : day[s]))
       .filter((d) => d && d.prep >= 40);
     if (longPrep.length) {
       blocks.push({
@@ -295,7 +435,9 @@ export const buildPrepTimeline = (plan) => {
     const morning = [];
     SLOTS.forEach((s) => {
       const d = day[s];
-      if (d && d.prep < 40) morning.push(`${s}: ${d.name} (~${d.prep} min)`);
+      if (day.eatOut?.[s]) morning.push(`${s}: eating out`);
+      else if (d && day.batch && s === 'dinner') morning.push(`${s}: ${d.name} — from Sunday batch, reheat 5 min`);
+      else if (d && d.prep < 40) morning.push(`${s}: ${d.name} (~${d.prep} min)`);
     });
     if (morning.length) {
       blocks.push({
@@ -324,18 +466,6 @@ export const buildGroceryList = (plan) => {
   });
   return Array.from(map.values()).sort((a, b) => b.count - a.count);
 };
-
-export const blinkitLink = (q) =>
-  `https://blinkit.com/s/?q=${encodeURIComponent(q)}`;
-
-export const zeptoLink = (q) =>
-  `https://www.zeptonow.com/search?query=${encodeURIComponent(q)}`;
-
-export const groceryAppLink = (app, q) =>
-  app === 'zepto' ? zeptoLink(q) : blinkitLink(q);
-
-export const groceryAppHome = (app) =>
-  app === 'zepto' ? 'https://www.zeptonow.com/' : 'https://blinkit.com/';
 
 // today's day name (Mon/Tue/...) using user's local timezone.
 export const todayName = () => {

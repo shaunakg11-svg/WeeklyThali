@@ -1,5 +1,5 @@
 /* eslint-disable no-restricted-globals */
-const CACHE = 'weeklythali-v2';
+const CACHE = 'sopa-v3';
 const PRECACHE = ['/', '/index.html', '/manifest.json', '/icon.svg'];
 
 self.addEventListener('install', (e) => {
@@ -38,7 +38,7 @@ self.addEventListener('fetch', (e) => {
 
 // Push notifications: render whatever payload is sent, fall back to a generic prep nudge.
 self.addEventListener('push', (event) => {
-  let data = { title: 'WeeklyThali', body: '🍲 Time to prep for tomorrow' };
+  let data = { title: 'Sopa', body: '🍲 Time to prep for tomorrow' };
   try {
     if (event.data) {
       const text = event.data.text();
@@ -46,13 +46,13 @@ self.addEventListener('push', (event) => {
     }
   } catch {}
 
-  const title = data.title || 'WeeklyThali';
+  const title = data.title || 'Sopa';
   const options = {
     body: data.body || '',
     icon: '/icon.svg',
     badge: '/icon.svg',
     data: { url: data.url || '/' },
-    tag: data.tag || 'wt-prep',
+    tag: data.tag || 'sopa-prep',
     renotify: false,
   };
   event.waitUntil(self.registration.showNotification(title, options));
@@ -60,7 +60,9 @@ self.addEventListener('push', (event) => {
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const target = (event.notification.data && event.notification.data.url) || '/';
+  const data = event.notification.data || {};
+  // Action buttons (e.g. "Send to cook", "Yes / Different / Ordered out") carry their own URLs.
+  const target = (event.action && data.actionUrls && data.actionUrls[event.action]) || data.url || '/';
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((wins) => {
       for (const client of wins) {

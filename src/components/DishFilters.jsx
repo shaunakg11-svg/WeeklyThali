@@ -1,7 +1,8 @@
 import React from 'react';
+import { EATING_STYLES } from '../data/eatingStyles';
 
 export const COURSE_FILTERS = [
-  'Rice', 'Sabji', 'Curry', 'Dal', 'Bread', 'Snack', 'Drink', 'Sweet', 'Chutney', 'Raita',
+  'Rice', 'Sabji', 'Curry', 'Dal', 'Bread', 'Bowl', 'Salad', 'Sandwich', 'Pasta', 'Grill', 'Snack', 'Drink', 'Sweet', 'Chutney', 'Raita',
 ].map((c) => ({ id: c, label: c, match: (d) => d.courseType === c }));
 
 export const TIME_FILTERS = [
@@ -30,7 +31,7 @@ export const FASTING_FILTERS = [
 ];
 
 export const REGION_FILTERS = [
-  'North Indian', 'South Indian', 'Gujarati', 'Maharashtrian', 'Bengali', 'Punjabi',
+  'North Indian', 'South Indian', 'Gujarati', 'Maharashtrian', 'Bengali', 'Punjabi', 'Western', 'Fusion',
 ].map((r) => ({ id: r, label: r, match: (d) => d.region === r }));
 
 const GROUPS = [
@@ -182,3 +183,26 @@ export const filterByMealType = (dishes, mealType) => {
   if (!mealType || mealType === 'all') return dishes;
   return dishes.filter((d) => d.category === mealType);
 };
+
+// Multi-select eating-style pills, shown as a row at the top of the Dish Library.
+export const EatingStylePills = ({ value = [], onChange }) => {
+  const toggle = (id) => onChange(value.includes(id) ? value.filter((x) => x !== id) : [...value, id]);
+  return (
+    <div className="style-pills" role="group" aria-label="Eating style">
+      {EATING_STYLES.map((st) => (
+        <button
+          key={st.id}
+          type="button"
+          className={`pill pill-sm ${value.includes(st.id) ? 'active' : ''}`}
+          aria-pressed={value.includes(st.id)}
+          onClick={() => toggle(st.id)}
+        >
+          <span aria-hidden>{st.emoji}</span> {st.label}
+        </button>
+      ))}
+    </div>
+  );
+};
+
+export const filterByStyles = (dishes, styles) =>
+  !styles || !styles.length ? dishes : dishes.filter((d) => styles.includes(d.eatingStyle));

@@ -4,48 +4,109 @@ import DishLibrary from './components/DishLibrary';
 import GeneratedPlan from './components/GeneratedPlan';
 import Profile from './components/Profile';
 import Onboarding from './components/Onboarding';
+import LoadingAnimation from './components/LoadingAnimation';
+import Acknowledge from './components/Acknowledge';
 import {
   getProfile, saveProfile,
   getPlan, savePlan,
+  getTodayPlan, saveTodayPlan,
   getInsight, saveInsight,
+  getOnboardingComplete, setOnboardingComplete,
+  getHomeMode, saveHomeMode,
+  getCookHistory, logCookEntries,
+  getBatchPlan, saveBatchPlan,
+  getGcalEvents,
+  dateKey,
 } from './utils/storage';
-import { defaultProfile, enabledDishes } from './utils/profile';
-import { generatePlan } from './utils/planner';
-import { fetchNutritionInsight } from './utils/groq';
-import { startPrepCheckTimer, stopPrepCheckTimer } from './utils/notifications';
+import { enabledDishes } from './utils/profile';
+import { generatePlan, generateToday, todayIndex, SLOTS } from './utils/planner';
+import { fetchNutritionInsight, generateSundayBatch } from './utils/groq';
+import { findVideosForPlan } from './utils/youtube';
+import { calendarSlotsFrom, gcalConnected } from './utils/gcal';
+import {
+  startNotificationTimer, stopNotificationTimer, anyNotificationsOn,
+} from './utils/notifications';
 
 const TABS = [
-  { id: 'home', label: 'Home', icon: '○' },
+  { id: 'home', label: 'Home', icon: '⌂' },
   { id: 'library', label: 'Dishes', icon: '◇' },
   { id: 'plan', label: 'Plan', icon: '☰' },
   { id: 'profile', label: 'Profile', icon: '◉' },
 ];
 
+const WEEK_LOADING_MS = 2600;
+const TODAY_LOADING_MS = 1100;
+
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Deep-link actions from notifications: ?view=today | ?cooklog=cooked|different|ordered|prompt | ?cook=send
+const readPendingAction = () => {
+  const q = new URLSearchParams(window.location.search);
+  let action = null;
+  if (q.get('cooklog')) action = { type: 'cooklog', value: q.get('cooklog') };
+  else if (q.get('cook')) action = { type: 'cook', value: q.get('cook') };
+  else if (q.get('view')) action = { type: 'view', value: q.get('view') };
+  if (action) window.history.replaceState({}, '', '/');
+  return action;
+};
+
+const planOpts = () => ({
+  history: getCookHistory(),
+  calendarSlots: gcalConnected() ? calendarSlotsFrom(getGcalEvents()) : {},
+});
+
+const isAckRoute = () => window.location.pathname.replace(/\/+$/, '') === '/ack';
+
 export default function App() {
+  if (isAckRoute()) return <Acknowledge />;
+  return <MainApp />;
+}
+
+function MainApp() {
+  const [profile, setProfile] = useState(getProfile);
   const [tab, setTab] = useState('home');
-  const [profile, setProfile] = useState(defaultProfile());
-  const [plan, setPlan] = useState(null);
-  const [insight, setInsight] = useState('');
+  const [plan, setPlan] = useState(getPlan);
+  const [todayPlan, setTodayPlan] = useState(getTodayPlan);
+  const [mode, setMode] = useState(getHomeMode);
+  const [insight, setInsight] = useState(getInsight);
   const [loadingInsight, setLoadingInsight] = useState(false);
-  const [onboarded, setOnboarded] = useState(false);
+  const [cookHistory, setCookHistory] = useState(getCookHistory);
+  const [batchPlan, setBatchPlan] = useState(getBatchPlan);
+  const [loading, setLoading] = useState(null); // { ms, headline }
+  // Pre-v3 builds never stored the onboarding flag, so a saved name counts as onboarded.
+  const [onboarded, setOnboarded] = useState(
+    () => getOnboardingComplete() || !!(getProfile().userName || '').trim()
+  );
+  const [pendingAction, setPendingAction] = useState(readPendingAction);
 
   useEffect(() => {
-    setProfile(getProfile());
-    setPlan(getPlan());
-    setInsight(getInsight());
+    if (pendingAction?.type === 'view' && pendingAction.value === 'today') {
+      setTab(todayPlan ? 'home' : 'plan');
+      if (todayPlan) setMode('today');
+      setPendingAction(null);
+    } else if (pendingAction) {
+      setTab('home');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const stateRef = useRef({ plan: null, profile: null });
-  stateRef.current = { plan, profile };
-
+  // Today's plan is only valid for the day it was made.
   useEffect(() => {
-    if (profile.prepNotifications && plan) {
-      startPrepCheckTimer(() => stateRef.current);
-    } else {
-      stopPrepCheckTimer();
+    if (todayPlan && todayPlan.date !== new Date().toDateString()) {
+      setTodayPlan(null);
+      saveTodayPlan(null);
     }
-    return () => stopPrepCheckTimer();
-  }, [profile.prepNotifications, plan]);
+  }, [todayPlan]);
+
+  const stateRef = useRef({});
+  stateRef.current = { plan, profile, todayPlan: mode === 'today' ? todayPlan : null };
+
+  const notifOn = anyNotificationsOn(profile);
+  useEffect(() => {
+    if (notifOn) startNotificationTimer(() => stateRef.current);
+    else stopNotificationTimer();
+    return () => stopNotificationTimer();
+  }, [notifOn]);
 
   const onUpdateProfile = (next) => {
     setProfile(next);
@@ -55,21 +116,46 @@ export default function App() {
   const onCompleteOnboarding = (data) => {
     saveProfile(data);
     setProfile(data);
+    setOnboardingComplete(true);
     setOnboarded(true);
     setTab('home');
   };
 
   const onResetOnboarding = () => {
+    setOnboardingComplete(false);
     setOnboarded(false);
   };
 
+  const onModeChange = (m) => {
+    setMode(m);
+    saveHomeMode(m);
+  };
+
   const onGenerate = useCallback(async () => {
-    const newPlan = generatePlan(profile);
+    setLoading({ ms: WEEK_LOADING_MS });
+    const newPlan = generatePlan(profile, planOpts());
+    await wait(WEEK_LOADING_MS);
     setPlan(newPlan);
     savePlan(newPlan);
     setInsight('');
     saveInsight('');
+    setLoading(null);
     setTab('plan');
+
+    // Background work: recipe videos for planned dishes only, Sunday batch plan, AI insight.
+    findVideosForPlan(newPlan).catch(() => {});
+
+    const batchDinners = newPlan.filter((d) => d.batch).map((d) => d.dinner?.name);
+    if (batchDinners.length) {
+      generateSundayBatch(batchDinners).then((text) => {
+        const bp = { text, dishes: batchDinners, at: Date.now() };
+        setBatchPlan(bp);
+        saveBatchPlan(bp);
+      });
+    } else {
+      setBatchPlan(null);
+      saveBatchPlan(null);
+    }
 
     setLoadingInsight(true);
     try {
@@ -85,29 +171,60 @@ export default function App() {
     }
   }, [profile]);
 
+  const onGenerateToday = useCallback(async () => {
+    setLoading({ ms: TODAY_LOADING_MS, headline: "Picking today's meals…" });
+    const t = generateToday(profile, { ...planOpts(), weekPlan: plan });
+    await wait(TODAY_LOADING_MS);
+    setTodayPlan(t);
+    saveTodayPlan(t);
+    setLoading(null);
+    findVideosForPlan([t]).catch(() => {});
+  }, [profile, plan]);
+
   const onUpdatePlan = (nextPlan) => {
     setPlan(nextPlan);
     savePlan(nextPlan);
   };
 
+  const onLogCook = (status) => {
+    const day = mode === 'today' && todayPlan ? todayPlan : plan?.[todayIndex()];
+    const date = dateKey();
+    const entries = SLOTS
+      .filter((s) => day?.[s] && !day.eatOut?.[s])
+      .map((s) => ({ date, meal: s, dishName: day[s].name, status }));
+    if (!entries.length) entries.push({ date, meal: 'dinner', dishName: '', status });
+    logCookEntries(entries);
+    setCookHistory(getCookHistory());
+  };
+
   if (!onboarded) {
-    return <Onboarding onComplete={onCompleteOnboarding} />;
+    return <Onboarding initial={profile.userName ? profile : null} onComplete={onCompleteOnboarding} />;
+  }
+
+  if (loading) {
+    return <LoadingAnimation duration={loading.ms} headline={loading.headline} />;
   }
 
   const dishes = enabledDishes(profile);
-  const fasting = profile.fastingDays || {};
 
   return (
     <div className="app">
       {tab === 'home' && (
         <Home
           profile={profile}
-          fasting={fasting}
-          onUpdateFasting={(f) => onUpdateProfile({ ...profile, fastingDays: f })}
+          onUpdateProfile={onUpdateProfile}
           onGenerate={onGenerate}
+          onGenerateToday={onGenerateToday}
           dishCount={dishes.length}
           plan={plan}
           onUpdatePlan={onUpdatePlan}
+          todayPlan={todayPlan}
+          mode={mode}
+          onModeChange={onModeChange}
+          cookHistory={cookHistory}
+          onLogCook={onLogCook}
+          pendingAction={pendingAction}
+          onClearPendingAction={() => setPendingAction(null)}
         />
       )}
       {tab === 'library' && (
@@ -121,6 +238,8 @@ export default function App() {
           loadingInsight={loadingInsight}
           onUpdatePlan={onUpdatePlan}
           onGoHome={() => setTab('home')}
+          onRegenerate={onGenerate}
+          batchPlan={batchPlan}
         />
       )}
       {tab === 'profile' && (
@@ -131,14 +250,15 @@ export default function App() {
         />
       )}
 
-      <nav className="nav">
+      <nav className="nav" aria-label="Main">
         {TABS.map((t) => (
           <button
             key={t.id}
             className={`nav-item ${tab === t.id ? 'active' : ''}`}
             onClick={() => setTab(t.id)}
+            aria-current={tab === t.id ? 'page' : undefined}
           >
-            <span className="nav-icon">{t.icon}</span>
+            <span className="nav-icon" aria-hidden>{t.icon}</span>
             <span>{t.label}</span>
           </button>
         ))}

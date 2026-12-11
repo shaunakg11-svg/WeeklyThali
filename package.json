@@ -1,6 +1,6 @@
 {
-  "name": "weekly-thali",
-  "version": "0.1.0",
+  "name": "sopa",
+  "version": "3.0.0",
   "private": true,
   "dependencies": {
     "react": "^18.3.1",
@@ -12,10 +12,21 @@
     "build": "react-scripts build"
   },
   "eslintConfig": {
-    "extends": ["react-app"]
+    "extends": [
+      "react-app"
+    ]
   },
   "browserslist": {
-    "production": [">0.2%", "not dead", "not op_mini all"],
-    "development": ["last 1 chrome version", "last 1 firefox version", "last 1 safari version"]
-  }
+    "production": [
+      ">0.2%",
+      "not dead",
+      "not op_mini all"
+    ],
+    "development": [
+      "last 1 chrome version",
+      "last 1 firefox version",
+      "last 1 safari version"
+    ]
+  },
+  "description": "Sopa \u2014 Plan your week. Eat well."
 }

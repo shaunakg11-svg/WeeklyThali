@@ -2,7 +2,7 @@ import { DAYS, SLOTS } from './planner';
 
 const apiKey = process.env.REACT_APP_GROQ_KEY;
 const ENDPOINT = 'https://api.groq.com/openai/v1/chat/completions';
-const MODEL_NAME = 'llama-3.3-70b-versatile';
+const MODEL_NAME = 'openai/gpt-oss-20b';
 
 const PLACEHOLDER_PREFIXES = ['your', 'placeholder', 'changeme', 'xxx', 'todo'];
 
@@ -33,6 +33,37 @@ export const keyError = () => {
   return null;
 };
 
+
+// Shared Groq call. gpt-oss models reason before answering; keep reasoning light so the
+// token budget goes to the actual reply instead of being spent thinking.
+const callGroq = async ({ system, user, maxTokens = 600, temperature = 0.7 }) => {
+  const res = await fetch(ENDPOINT, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model: MODEL_NAME,
+      max_tokens: maxTokens,
+      temperature,
+      reasoning_effort: 'low',
+      messages: [
+        { role: 'system', content: system },
+        { role: 'user', content: user },
+      ],
+    }),
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    throw new Error(`Groq ${res.status}: ${body.slice(0, 120)}`);
+  }
+  const data = await res.json();
+  const text = data?.choices?.[0]?.message?.content?.trim();
+  if (!text) throw new Error('Empty response from Groq');
+  return text;
+};
+
 const SIMULATED = [
   'Your week balances grains, dals, and vegetables nicely. Consider adding a glass of buttermilk or curd at lunch for gut health and a little extra protein.',
   'Good variety across the days. Lunches are carb-heavy though — try pairing them with a cucumber-onion salad or a small bowl of sprouts to lift fibre.',
@@ -45,7 +76,7 @@ const planToText = (plan) =>
   plan
     .map((day, i) => {
       const tag = day.fasting ? ' (fasting)' : '';
-      const meals = SLOTS.map((s) => `${s}: ${day[s]?.name || '—'}`).join(', ');
+      const meals = SLOTS.map((s) => `${s}: ${day.eatOut?.[s] ? 'eating out' : (day[s]?.name || '—')}`).join(', ');
       return `${DAYS[i]}${tag}: ${meals}`;
     })
     .join('\n');
@@ -66,38 +97,14 @@ export const fetchNutritionInsight = async (plan, profile = {}) => {
     : '';
 
   const systemPrompt = patterns
-    ? `You are a friendly Indian nutritionist. The user has stated their eating patterns: "${patterns}". When you reply, weave in whether the plan reflects those patterns. Reply in 2-3 plain sentences, no markdown, no bullet points, warm tone.`
-    : 'You are a friendly Indian nutritionist. Reply in 2-3 plain sentences, no markdown, no bullet points, warm tone.';
+    ? `You are a friendly nutritionist who knows Indian and Western home cooking. The user has stated their eating patterns: "${patterns}". When you reply, weave in whether the plan reflects those patterns. Reply in 2-3 plain sentences, no markdown, no bullet points, warm tone.`
+    : 'You are a friendly nutritionist who knows Indian and Western home cooking. Reply in 2-3 plain sentences, no markdown, no bullet points, warm tone.';
 
-  const res = await fetch(ENDPOINT, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model: MODEL_NAME,
-      max_tokens: 320,
-      temperature: 0.7,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        {
-          role: 'user',
-          content: `Read this 7-day Indian meal plan and give a 2-3 sentence nutrition insight — call out one strength and one practical suggestion (more protein, more greens, hydration, etc.).\n\n${planToText(plan)}${patternsBlock}`,
-        },
-      ],
-    }),
+  return callGroq({
+    system: systemPrompt,
+    user: `Read this 7-day meal plan and give a 2-3 sentence nutrition insight — call out one strength and one practical suggestion (more protein, more greens, hydration, etc.).\n\n${planToText(plan)}${patternsBlock}`,
+    maxTokens: 600,
   });
-
-  if (!res.ok) {
-    const body = await res.text().catch(() => '');
-    throw new Error(`Groq ${res.status}: ${body.slice(0, 120)}`);
-  }
-
-  const data = await res.json();
-  const text = data?.choices?.[0]?.message?.content?.trim();
-  if (!text) throw new Error('Empty response from Groq');
-  return text;
 };
 
 // Local fallback ideas for "Clean My Fridge" when no API key is configured.
@@ -152,40 +159,59 @@ export const suggestLeftoverDishes = async (leftoversText, profile = {}) => {
   const dietLine = profile.diet ? `User diet: ${profile.diet}.` : '';
   const patternsLine = patterns ? `User's eating patterns: "${patterns}".` : '';
 
-  const res = await fetch(ENDPOINT, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model: MODEL_NAME,
-      max_tokens: 360,
-      temperature: 0.7,
-      messages: [
-        {
-          role: 'system',
-          content:
-            'You are a creative Indian home cook. The user gives you leftovers; you suggest exactly 3 dishes that use those leftovers. Reply ONLY with valid JSON: an array of 3 objects, each {"name": string, "desc": one-line description, "time": estimated cook time like "15 min"}. No prose, no markdown fences.',
-        },
-        {
-          role: 'user',
-          content: `${dietLine} ${patternsLine}\nLeftovers: ${trimmed}\n\nReturn 3 creative Indian dish ideas as a JSON array.`,
-        },
-      ],
-    }),
+  const text = await callGroq({
+    system:
+      'You are a creative home cook (Indian and Western). The user gives you leftovers; you suggest exactly 3 dishes that use those leftovers. Reply ONLY with valid JSON: an array of 3 objects, each {"name": string, "desc": one-line description, "time": estimated cook time like "15 min"}. No prose, no markdown fences.',
+    user: `${dietLine} ${patternsLine}\nLeftovers: ${trimmed}\n\nReturn 3 creative dish ideas as a JSON array.`,
+    maxTokens: 700,
   });
-
-  if (!res.ok) {
-    const body = await res.text().catch(() => '');
-    throw new Error(`Groq ${res.status}: ${body.slice(0, 120)}`);
-  }
-
-  const data = await res.json();
-  const text = data?.choices?.[0]?.message?.content?.trim() || '';
   const parsed = tryParseJsonArray(text);
   if (!parsed) throw new Error('AI returned an unexpected format. Try again.');
   const result = normaliseSuggestions(parsed);
   if (!result.length) throw new Error('AI returned no usable suggestions.');
   return result;
+};
+
+// ---- Cook WhatsApp: translate the daily menu ----
+// menuText is the English message; returns it in the cook's language (links/URLs untouched).
+export const translateMenuForCook = async (menuText, language = 'English') => {
+  if (!menuText) return '';
+  if (language === 'English' || !hasKey()) return menuText;
+  try {
+    const out = await callGroq({
+      system: `You translate short WhatsApp messages for a household cook in India into ${language}. Use the native script, simple everyday words, and keep dish names recognisable (transliterate rather than translate them). Keep every URL, number, emoji and line break exactly as given. Reply with the translated message only.`,
+      user: menuText,
+      maxTokens: 900,
+      temperature: 0.3,
+    });
+    return out;
+  } catch {
+    return menuText;
+  }
+};
+
+// ---- Sunday batch prep: a ~2 hour plan for N weekday dinners ----
+export const generateSundayBatch = async (dishNames = []) => {
+  const list = dishNames.filter(Boolean);
+  const fallback = [
+    '0:00 — Start rice / grains and any dal or beans in the pressure cooker.',
+    '0:15 — Chop all onions, tomatoes, ginger-garlic for the week in one go.',
+    ...list.map((n, i) => {
+      const m = 30 + i * 20;
+      return `${Math.floor(m / 60)}:${String(m % 60).padStart(2, '0')} — Cook ${n}; cool and box it.`;
+    }),
+    '1:45 — Label boxes by day. Fridge Mon–Wed, freeze Thu–Fri.',
+    'Reheat each night ~5 min, add fresh garnish.',
+  ].join('\n');
+  if (!list.length) return '';
+  if (!hasKey()) return fallback;
+  try {
+    return await callGroq({
+      system: 'You are a practical meal-prep coach. Write a 2-hour Sunday batch-cooking plan as 6-10 short timestamped lines like "0:00 — ...". Overlap tasks smartly (pressure cooker while chopping, etc.). Include storage and reheating tips at the end. Plain text, no markdown.',
+      user: `Batch-cook these weekday dinners for one person: ${list.join(', ')}.`,
+      maxTokens: 900,
+    });
+  } catch {
+    return fallback;
+  }
 };
